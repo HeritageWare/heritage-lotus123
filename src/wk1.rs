@@ -5,6 +5,7 @@ use std::fmt;
 const BOF: u16 = 0x0000;
 const EOF: u16 = 0x0001;
 const INTEGER: u16 = 0x000D;
+const NUMBER: u16 = 0x000E;
 const LABEL: u16 = 0x000F;
 const MAX_RECORDS: usize = 100_000;
 
@@ -55,7 +56,14 @@ pub struct Cell<'a> {
 #[derive(Debug, PartialEq, Eq)]
 pub enum Value<'a> {
     Integer(i16),
-    Label { prefix: u8, bytes: &'a [u8] },
+    /// Original IEEE 754 binary64 bits. Use `f64::from_bits` to obtain the value.
+    Number {
+        bits: u64,
+    },
+    Label {
+        prefix: u8,
+        bytes: &'a [u8],
+    },
 }
 
 #[derive(Debug)]
@@ -95,7 +103,7 @@ impl<'a> Worksheet<'a> {
                 BOF => return Err(invalid(offset, "unexpected second BOF")),
                 EOF if payload.is_empty() && next.is_empty() => return Ok(sheet),
                 EOF => return Err(invalid(offset, "unexpected bytes at or after EOF")),
-                INTEGER | LABEL => sheet.cells.push(cell(tag, payload, offset)?),
+                INTEGER | NUMBER | LABEL => sheet.cells.push(cell(tag, payload, offset)?),
                 _ => sheet.skipped += 1,
             }
             rest = next;
@@ -148,6 +156,13 @@ fn cell(tag: u16, payload: &[u8], offset: usize) -> Result<Cell<'_>, Error> {
     let value = match (tag, tail) {
         (INTEGER, [lo, hi]) => Value::Integer(i16::from_le_bytes([*lo, *hi])),
         (INTEGER, _) => return Err(invalid(offset, "invalid integer cell length")),
+        (NUMBER, bytes) => Value::Number {
+            bits: u64::from_le_bytes(
+                bytes
+                    .try_into()
+                    .map_err(|_| invalid(offset, "invalid number cell length"))?,
+            ),
+        },
         (LABEL, [prefix, bytes @ .., 0]) if !bytes.contains(&0) => Value::Label {
             prefix: *prefix,
             bytes,

@@ -2,7 +2,7 @@
 
 Independent tooling for historical Lotus 1-2-3 worksheet formats and workflows.
 
-The initial executable inspects WK1 version `0x0406` and lists integer and label cell records. It is a read-only slice for the DOS Release 2.x worksheet family, supported by public format evidence and synthetic tests. Validation against a chosen original release remains pending. [WK1 profile](specs/wk1.md)
+The executable inspects WK1 version `0x0406` and lists integer, floating-point number, and label cell records. It is a read-only slice for the DOS Release 2.x worksheet family, supported by public format evidence and synthetic tests. Validation against a chosen original release remains pending. [WK1 profile](specs/wk1.md)
 
 ## Quick start
 
@@ -14,7 +14,7 @@ cargo run --locked -- wk1 cells fixtures/demo.wk1
 cargo test --locked
 ```
 
-`inspect` gives the version and counts for framed records, unsupported records, and listed cells. `cells` prints tab-separated rows with one-based coordinates, original format and label prefix bytes in hexadecimal, and the stored value. Label output preserves printable ASCII, doubles backslashes, and escapes other bytes as `\xNN`.
+`inspect` gives the version and counts for framed records, unsupported records, and listed cells. `cells` prints tab-separated rows with one-based coordinates, original format and label prefix bytes in hexadecimal, and the stored value. Floating-point numbers use Rust's floating-point text representation. The Rust reader also exposes their original bits. Label output preserves printable ASCII, doubles backslashes, and escapes other bytes as `\xNN`.
 
 Calculation, macros, historical keyboard workflows, and workbook editing remain separate milestones. This implementation has no dependency on the xBase runtime.
 

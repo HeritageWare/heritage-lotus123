@@ -7,7 +7,7 @@ use std::process::ExitCode;
 
 use heritage_lotus123::wk1::{MAX_FILE_BYTES, VERSION, Value, Worksheet};
 
-const USAGE: &str = "Usage:\n  heritage-lotus123 wk1 inspect <file.wk1>\n  heritage-lotus123 wk1 cells <file.wk1>\n\nSupported profile: WK1 version 0x0406, integer and label cell records.";
+const USAGE: &str = "Usage:\n  heritage-lotus123 wk1 inspect <file.wk1>\n  heritage-lotus123 wk1 cells <file.wk1>\n\nSupported profile: WK1 version 0x0406, integer, number, and label cell records.";
 
 enum Command<'a> {
     Help,
@@ -91,6 +91,7 @@ fn cells(sheet: &Worksheet<'_>, out: &mut impl Write) -> io::Result<()> {
         )?;
         match cell.value {
             Value::Integer(value) => writeln!(out, "integer\t\t{value}")?,
+            Value::Number { bits } => writeln!(out, "number\t\t{:?}", f64::from_bits(bits))?,
             Value::Label { prefix, bytes } => {
                 write!(out, "label\t{prefix:02X}\t")?;
                 for &byte in bytes {
