@@ -1,18 +1,24 @@
 # HeritageWare Lotus 1-2-3
 
-Independent compatibility engine for historical Lotus 1-2-3 formats and workflows.
+Independent tooling for historical Lotus 1-2-3 worksheet formats and workflows.
 
-Select an exact DOS release through research. Track workbook formats, calculation behavior, historical keyboard workflows and macros. The spreadsheet engine is independent of xBase.
+The initial executable inspects WK1 version `0x0406` and lists integer and label cell records. It is a read-only slice for the DOS Release 2.x worksheet family, supported by public format evidence and synthetic tests. Validation against a chosen original release remains pending. [WK1 profile](specs/wk1.md)
 
-**Status:** Foundation setup. No implementation or conformance results have been published.
+## Quick start
 
-## First milestone
+Install [rustup](https://rustup.rs/), then run from the repository root. The toolchain is pinned to Rust 1.99.1.
 
-Identify one original release and workbook format. Verify record semantics against lawful references before a bounded read-only parser.
+```sh
+cargo run --locked -- wk1 inspect fixtures/demo.wk1
+cargo run --locked -- wk1 cells fixtures/demo.wk1
+cargo test --locked
+```
 
-See the [Foundation roadmap](https://github.com/heritageware/foundation/blob/main/ROADMAP.md), [compatibility policy](https://github.com/heritageware/foundation/blob/main/COMPATIBILITY.md), and [conformance plan](https://github.com/heritageware/foundation/blob/main/CONFORMANCE.md).
+`inspect` gives the version and counts for framed records, unsupported records, and listed cells. `cells` prints tab-separated rows with one-based coordinates, original format and label prefix bytes in hexadecimal, and the stored value. Label output preserves printable ASCII, doubles backslashes, and escapes other bytes as `\xNN`.
 
-This project is independent of the original vendors. Product names identify historical compatibility targets.
+Calculation, macros, historical keyboard workflows, and workbook editing remain separate milestones. This implementation has no dependency on the xBase runtime.
+
+This project is independent of the original vendors. Product names identify historical compatibility targets. See the [Foundation roadmap](https://github.com/heritageware/foundation/blob/main/ROADMAP.md) and the [compatibility policy](https://github.com/heritageware/foundation/blob/main/COMPATIBILITY.md).
 
 ## License
 

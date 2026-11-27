@@ -1,5 +1,13 @@
 # Testing
 
-The repository currently contains project documentation. Add commands and native CI results alongside the first Rust workspace. Follow the [Foundation conformance and CI plan](https://github.com/heritageware/foundation/blob/main/CONFORMANCE.md).
+Run from the repository root with the pinned Rust toolchain.
 
-Use synthetic or explicitly redistributable fixtures. Record exact reference versions and distinguish reference-verified, specification-derived, and implementation-only cases. Keep expected results independent of the implementation.
+```sh
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo test --workspace --locked
+```
+
+The tests exercise bounded record parsing, unsupported versions, integer signs, label prefix and byte preservation, and CLI output. [Fixture provenance](fixtures/README.md)
+
+The evidence is specification-derived for the on-disk layout and implementation-only for CLI and malformed-input behavior. An original Lotus executable is still needed for reference verification. Follow the [Foundation conformance and CI plan](https://github.com/heritageware/foundation/blob/main/CONFORMANCE.md) when adding reference runs.
