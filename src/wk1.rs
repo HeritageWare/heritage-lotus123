@@ -7,6 +7,7 @@ const EOF: u16 = 0x0001;
 const INTEGER: u16 = 0x000D;
 const NUMBER: u16 = 0x000E;
 const LABEL: u16 = 0x000F;
+const FORMULA: u16 = 0x0010;
 const MAX_RECORDS: usize = 100_000;
 
 /// The WK1 version word in this profile's opening record.
@@ -64,6 +65,41 @@ pub enum Value<'a> {
         prefix: u8,
         bytes: &'a [u8],
     },
+    Formula {
+        /// Original bits of the stored binary64 result.
+        cached_bits: u64,
+        /// Framed formula bytes in their original order.
+        tokens: &'a [u8],
+    },
+}
+
+/// Interpretation of a WK1 formula cache. The cell retains its original bits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FormulaCache {
+    Binary64(u64),
+    Error,
+    NotAvailable,
+}
+
+impl FormulaCache {
+    /// Classify the exact WK1 cache sentinels for `ERR` and `NA`.
+    pub fn from_bits(bits: u64) -> Self {
+        match bits {
+            0x7FF0_0000_0000_0000 => Self::Error,
+            0xFFF0_0000_0000_0000 => Self::NotAvailable,
+            _ => Self::Binary64(bits),
+        }
+    }
+}
+
+impl fmt::Display for FormulaCache {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match *self {
+            Self::Binary64(bits) => write!(f, "{:?}", f64::from_bits(bits)),
+            Self::Error => f.write_str("ERR"),
+            Self::NotAvailable => f.write_str("NA"),
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -103,7 +139,7 @@ impl<'a> Worksheet<'a> {
                 BOF => return Err(invalid(offset, "unexpected second BOF")),
                 EOF if payload.is_empty() && next.is_empty() => return Ok(sheet),
                 EOF => return Err(invalid(offset, "unexpected bytes at or after EOF")),
-                INTEGER | NUMBER | LABEL => sheet.cells.push(cell(tag, payload, offset)?),
+                INTEGER | NUMBER | LABEL | FORMULA => sheet.cells.push(cell(tag, payload, offset)?),
                 _ => sheet.skipped += 1,
             }
             rest = next;
@@ -172,6 +208,23 @@ fn cell(tag: u16, payload: &[u8], offset: usize) -> Result<Cell<'_>, Error> {
                 offset,
                 "expected a label prefix and a final zero byte",
             ));
+        }
+        (FORMULA, bytes) => {
+            let Some((cached, [len_lo, len_hi, tokens @ ..])) = bytes.split_first_chunk::<8>()
+            else {
+                return Err(invalid(offset, "truncated formula header"));
+            };
+            let token_length = usize::from(u16::from_le_bytes([*len_lo, *len_hi]));
+            if token_length != tokens.len() {
+                return Err(invalid(
+                    offset,
+                    "formula token length does not match payload",
+                ));
+            }
+            Value::Formula {
+                cached_bits: u64::from_le_bytes(*cached),
+                tokens,
+            }
         }
         _ => unreachable!("cell opcodes are checked by the worksheet parser"),
     };

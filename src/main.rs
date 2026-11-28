@@ -5,14 +5,15 @@ use std::io::{self, BufWriter, Read, Write};
 use std::path::Path;
 use std::process::ExitCode;
 
-use heritage_lotus123::wk1::{MAX_FILE_BYTES, VERSION, Value, Worksheet};
+use heritage_lotus123::wk1::{FormulaCache, MAX_FILE_BYTES, VERSION, Value, Worksheet};
 
-const USAGE: &str = "Usage:\n  heritage-lotus123 wk1 inspect <file.wk1>\n  heritage-lotus123 wk1 cells <file.wk1>\n\nSupported profile: WK1 version 0x0406, integer, number, and label cell records.";
+const USAGE: &str = "Usage:\n  heritage-lotus123 wk1 inspect <file.wk1>\n  heritage-lotus123 wk1 cells <file.wk1>\n  heritage-lotus123 wk1 formulas <file.wk1>\n\nSupported profile: WK1 version 0x0406, integer, number, label, and formula cell records.";
 
 enum Command<'a> {
     Help,
     Inspect(&'a Path),
     Cells(&'a Path),
+    Formulas(&'a Path),
 }
 
 fn parse_args(args: &[OsString]) -> Option<Command<'_>> {
@@ -24,6 +25,9 @@ fn parse_args(args: &[OsString]) -> Option<Command<'_>> {
         }
         [wk1, cells, path] if wk1 == "wk1" && cells == "cells" => {
             Some(Command::Cells(Path::new(path)))
+        }
+        [wk1, formulas, path] if wk1 == "wk1" && formulas == "formulas" => {
+            Some(Command::Formulas(Path::new(path)))
         }
         _ => None,
     }
@@ -51,7 +55,7 @@ fn run(command: Command<'_>, out: &mut impl Write) -> Result<(), Box<dyn Error>>
             writeln!(out, "{USAGE}")?;
             return Ok(());
         }
-        Command::Inspect(path) | Command::Cells(path) => path,
+        Command::Inspect(path) | Command::Cells(path) | Command::Formulas(path) => path,
     };
     let metadata = path.metadata()?;
     if !metadata.is_file() || metadata.len() > MAX_FILE_BYTES as u64 {
@@ -66,6 +70,7 @@ fn run(command: Command<'_>, out: &mut impl Write) -> Result<(), Box<dyn Error>>
     match command {
         Command::Inspect(_) => inspect(&sheet, out)?,
         Command::Cells(_) => cells(&sheet, out)?,
+        Command::Formulas(_) => formulas(&sheet, out)?,
         Command::Help => unreachable!(),
     }
     Ok(())
@@ -92,6 +97,9 @@ fn cells(sheet: &Worksheet<'_>, out: &mut impl Write) -> io::Result<()> {
         match cell.value {
             Value::Integer(value) => writeln!(out, "integer\t\t{value}")?,
             Value::Number { bits } => writeln!(out, "number\t\t{:?}", f64::from_bits(bits))?,
+            Value::Formula { cached_bits, .. } => {
+                writeln!(out, "formula\t\t{}", FormulaCache::from_bits(cached_bits))?
+            }
             Value::Label { prefix, bytes } => {
                 write!(out, "label\t{prefix:02X}\t")?;
                 for &byte in bytes {
@@ -103,6 +111,30 @@ fn cells(sheet: &Worksheet<'_>, out: &mut impl Write) -> io::Result<()> {
                 }
                 writeln!(out)?;
             }
+        }
+    }
+    Ok(())
+}
+
+fn formulas(sheet: &Worksheet<'_>, out: &mut impl Write) -> io::Result<()> {
+    writeln!(out, "row\tcolumn\tformat\tcached-bits\ttokens")?;
+    for cell in sheet.cells() {
+        if let Value::Formula {
+            cached_bits,
+            tokens,
+        } = cell.value
+        {
+            write!(
+                out,
+                "{}\t{}\t{:02X}\t{cached_bits:016X}\t",
+                cell.row + 1,
+                cell.column + 1,
+                cell.format
+            )?;
+            for byte in tokens {
+                write!(out, "{byte:02X}")?;
+            }
+            writeln!(out)?;
         }
     }
     Ok(())

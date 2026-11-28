@@ -1,17 +1,19 @@
 use std::path::Path;
 use std::process::Command;
 
-use heritage_lotus123::wk1::{Cell, Error, Value, Worksheet};
+use heritage_lotus123::wk1::{Cell, Error, FormulaCache, Value, Worksheet};
 
 const DEMO: &[u8] = include_bytes!("../fixtures/demo.wk1");
 const INTEGER_OFFSET: usize = 18;
 const LABEL_OFFSET: usize = 29;
 const NUMBER_OFFSET: usize = 45;
+const FORMULA_OFFSET: usize = 62;
+const FORMULA_TOKEN_OFFSET: usize = FORMULA_OFFSET + 4 + 15;
 
 #[test]
 fn lists_supported_cells_and_preserves_record_metadata() {
     let sheet = Worksheet::parse(DEMO).unwrap();
-    assert_eq!(sheet.record_count(), 6);
+    assert_eq!(sheet.record_count(), 9);
     assert_eq!(sheet.skipped_count(), 1);
     assert_eq!(
         sheet.cells(),
@@ -37,6 +39,33 @@ fn lists_supported_cells_and_preserves_record_metadata() {
                 format: 0x02,
                 value: Value::Number {
                     bits: (-12.375_f64).to_bits(),
+                },
+            },
+            Cell {
+                row: 0,
+                column: 3,
+                format: 0x02,
+                value: Value::Formula {
+                    cached_bits: 1.5_f64.to_bits(),
+                    tokens: b"\x05\x06\0\x05\x04\0\x0c\x03",
+                },
+            },
+            Cell {
+                row: 0,
+                column: 4,
+                format: 0x02,
+                value: Value::Formula {
+                    cached_bits: 0x7FF0_0000_0000_0000,
+                    tokens: b"\x05\x01\0\x05\0\0\x0c\x03",
+                },
+            },
+            Cell {
+                row: 0,
+                column: 5,
+                format: 0x02,
+                value: Value::Formula {
+                    cached_bits: 0xFFF0_0000_0000_0000,
+                    tokens: b"\x1f\x03",
                 },
             },
         ],
@@ -125,6 +154,52 @@ fn reads_number_bits_and_validates_the_payload_length() {
 }
 
 #[test]
+fn reads_formula_cache_bits_and_opaque_tokens() {
+    let mut bytes = DEMO.to_vec();
+    let cached = FORMULA_OFFSET + 4 + 5;
+    let bits = 0x7ff8_0000_0000_0042_u64;
+    bytes[cached..cached + 8].copy_from_slice(&bits.to_le_bytes());
+    bytes[FORMULA_TOKEN_OFFSET] = 0xff;
+    let sheet = Worksheet::parse(&bytes).unwrap();
+    assert_eq!(
+        sheet.cells()[3].value,
+        Value::Formula {
+            cached_bits: bits,
+            tokens: b"\xff\x06\0\x05\x04\0\x0c\x03",
+        }
+    );
+    assert_eq!(FormulaCache::from_bits(bits), FormulaCache::Binary64(bits));
+}
+
+#[test]
+fn rejects_formula_records_with_inconsistent_framing() {
+    for length in [7_u16, 9] {
+        let mut bytes = DEMO.to_vec();
+        bytes[FORMULA_TOKEN_OFFSET - 2..FORMULA_TOKEN_OFFSET]
+            .copy_from_slice(&length.to_le_bytes());
+        assert_eq!(
+            Worksheet::parse(&bytes).unwrap_err(),
+            Error::Record {
+                offset: FORMULA_OFFSET,
+                reason: "formula token length does not match payload",
+            }
+        );
+    }
+
+    let mut bytes = DEMO.to_vec();
+    let payload = FORMULA_OFFSET + 4;
+    bytes[FORMULA_OFFSET + 2..payload].copy_from_slice(&14_u16.to_le_bytes());
+    bytes.drain(payload + 14..FORMULA_TOKEN_OFFSET + 8);
+    assert_eq!(
+        Worksheet::parse(&bytes).unwrap_err(),
+        Error::Record {
+            offset: FORMULA_OFFSET,
+            reason: "truncated formula header",
+        }
+    );
+}
+
+#[test]
 fn cli_inspects_the_fixture_and_escapes_label_bytes() {
     let exe = env!("CARGO_BIN_EXE_heritage-lotus123");
     let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/demo.wk1");
@@ -136,7 +211,7 @@ fn cli_inspects_the_fixture_and_escapes_label_bytes() {
     assert!(inspect.status.success());
     assert_eq!(
         String::from_utf8(inspect.stdout).unwrap(),
-        "format\tWK1\nversion\t0406\nrecords\t6\nskipped-records\t1\nlisted-cells\t3\n",
+        "format\tWK1\nversion\t0406\nrecords\t9\nskipped-records\t1\nlisted-cells\t6\n",
     );
 
     let cells = Command::new(exe)
@@ -147,6 +222,30 @@ fn cli_inspects_the_fixture_and_escapes_label_bytes() {
     assert!(cells.status.success());
     assert_eq!(
         String::from_utf8(cells.stdout).unwrap(),
-        "row\tcolumn\tformat\tkind\tprefix\tvalue\n1\t1\t00\tinteger\t\t-42\n2\t2\t75\tlabel\t27\tCAFE\\x82\n1\t3\t02\tnumber\t\t-12.375\n",
+        concat!(
+            "row\tcolumn\tformat\tkind\tprefix\tvalue\n",
+            "1\t1\t00\tinteger\t\t-42\n",
+            "2\t2\t75\tlabel\t27\tCAFE\\x82\n",
+            "1\t3\t02\tnumber\t\t-12.375\n",
+            "1\t4\t02\tformula\t\t1.5\n",
+            "1\t5\t02\tformula\t\tERR\n",
+            "1\t6\t02\tformula\t\tNA\n",
+        ),
+    );
+
+    let formulas = Command::new(exe)
+        .args(["wk1", "formulas"])
+        .arg(&fixture)
+        .output()
+        .unwrap();
+    assert!(formulas.status.success());
+    assert_eq!(
+        String::from_utf8(formulas.stdout).unwrap(),
+        concat!(
+            "row\tcolumn\tformat\tcached-bits\ttokens\n",
+            "1\t4\t02\t3FF8000000000000\t0506000504000C03\n",
+            "1\t5\t02\t7FF0000000000000\t0501000500000C03\n",
+            "1\t6\t02\tFFF0000000000000\t1F03\n",
+        ),
     );
 }
