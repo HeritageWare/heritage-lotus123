@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::{fs, io};
 
 use heritage_dos_console::{COLS, Color, HeadlessBackend, ROWS, parse_scripted_keys};
-use heritage_lotus123::sheet::Sheet;
+use heritage_lotus123::sheet::{Address, Sheet};
 use heritage_lotus123::tui::Session;
 use heritage_lotus123::wk1::{Value, Worksheet};
 
@@ -97,7 +97,7 @@ fn displays_the_dos_layout_attributes_and_input_cursor() {
     assert_eq!(range.cell(1, 11).unwrap().attr.bg(), Color::LightGray);
     assert_eq!(
         range.render_text_lines()[2].trim_end(),
-        "Erase  Format  Label"
+        "Erase  Format  Label  Name  Value  Transpose"
     );
 
     let entry = backend.last_frame().unwrap();
@@ -252,13 +252,16 @@ fn copies_moves_clears_and_quits_through_the_ring_menu() {
 #[test]
 fn unsupported_commands_report_their_status_and_escape_backs_out() {
     let workspace = Workspace::new();
-    for (script, name) in [("/ppr", "Range"), ("/gv", "View"), ("/sd", "DOS")] {
+    for (script, name) in [("/ppr", "Range"), ("/gs", "Save"), ("/sd", "DOS")] {
         let lines = workspace.run(&format!("TEXT:{script}"), None);
         assert!(lines[0].ends_with("READY"));
         assert!(lines[24].contains(&format!("{name} is unavailable in v0.1")));
     }
     let lines = workspace.run("TEXT:/rf\nESC", None);
-    assert_eq!(lines[1].trim_end(), "Erase  Format  Label  Name");
+    assert_eq!(
+        lines[1].trim_end(),
+        "Erase  Format  Label  Name  Value  Transpose"
+    );
     assert_eq!(lines[2].trim_end(), "Fixed  General  Currency  Percent");
 }
 
@@ -521,6 +524,177 @@ fn data_sort_orders_rows_and_recalculates_formulas_in_both_directions() {
     let reset = workspace.run(&format!("{input}D\nR\nG"), None);
     assert!(reset[0].ends_with("ERROR"));
     assert!(reset[24].contains("Set Data-Range before sorting"));
+}
+
+fn replay_sheet(entries: &[(&str, &str)], script: &str) -> HeadlessBackend {
+    let mut sheet = Sheet::default();
+    for &(address, text) in entries {
+        sheet.enter(Address::parse(address).unwrap(), text).unwrap();
+    }
+    let mut backend = HeadlessBackend::with_keys(parse_scripted_keys(script).unwrap());
+    Session::new(sheet, None).run(&mut backend).unwrap();
+    backend
+}
+
+#[test]
+fn stage_5i_data_sort_secondary_key_breaks_primary_ties() {
+    let backend = replay_sheet(
+        &[
+            ("A1", "east"),
+            ("B1", "2"),
+            ("C1", "+B1*10"),
+            ("A2", "west"),
+            ("B2", "9"),
+            ("C2", "+B2*10"),
+            ("A3", "east"),
+            ("B3", "4"),
+            ("C3", "+B3*10"),
+            ("D1", "+C1"),
+        ],
+        "TEXT:/dsdA1..C3\nENTER\nTEXT:pA1 A\nENTER\nTEXT:sB2\nENTER\nD\nG\nRIGHT\nRIGHT",
+    );
+    let lines = backend.last_frame().unwrap().render_text_lines();
+    assert!(lines[0].starts_with("C1: +B1*10"));
+    assert_eq!(&lines[4][5..41], "east             4       40       40");
+    assert_eq!(&lines[5][5..32], "east             2       20");
+    assert_eq!(&lines[6][5..32], "west             9       90");
+}
+
+#[test]
+fn stage_5i_range_value_copies_static_numeric_and_text_results() {
+    let backend = replay_sheet(
+        &[
+            ("A1", "3"),
+            ("B1", "+A1*2"),
+            ("C1", "+\"n=\"&@STRING(A1,0)"),
+        ],
+        "SHIFT+RIGHT\nSHIFT+RIGHT\nTEXT:/rv\nENTER\nTEXT:E1\nENTER\nHOME\nTEXT:8\nENTER\nRIGHT\nRIGHT\nRIGHT\nRIGHT\nRIGHT",
+    );
+    let lines = backend.last_frame().unwrap().render_text_lines();
+    assert!(lines[0].starts_with("F1: 6"));
+    assert_eq!(&lines[4][5..32], "        8       16n=8      ");
+    assert_eq!(&lines[4][41..68], "        3        6n=3      ");
+}
+
+#[test]
+fn stage_5i_range_transpose_copies_a_rectangle_by_value() {
+    let backend = replay_sheet(
+        &[
+            ("A1", "North"),
+            ("B1", "2"),
+            ("C1", "+B1*3"),
+            ("A2", "South"),
+            ("C2", "5"),
+        ],
+        "TEXT:/rtA1..C2\nENTER\nTEXT:E2\nENTER\nHOME\nRIGHT\nTEXT:7\nENTER",
+    );
+    let lines = backend.last_frame().unwrap().render_text_lines();
+    assert_eq!(&lines[4][23..32], "       21");
+    assert_eq!(&lines[5][41..59], "North    South    ");
+    assert_eq!(&lines[6][41..59], "        2         ");
+    assert_eq!(&lines[7][41..59], "        6        5");
+}
+
+#[test]
+fn stage_5i_data_table_one_uses_all_headers_and_restores_input() {
+    let backend = replay_sheet(
+        &[
+            ("B1", "+E1*E1"),
+            ("C1", "+E1+10"),
+            ("A2", "2"),
+            ("A3", "4"),
+            ("E1", "9"),
+        ],
+        "TEXT:/dt1A1..C3\nENTER\nTEXT:E1\nENTER",
+    );
+    let lines = backend.last_frame().unwrap().render_text_lines();
+    assert!(lines[0].ends_with("READY"));
+    assert!(lines[24].contains("Calculated data table"));
+    assert_eq!(&lines[4][14..50], "       81       19                 9");
+    assert_eq!(&lines[5][5..32], "        2        4       12");
+    assert_eq!(&lines[6][5..32], "        4       16       14");
+}
+
+#[test]
+fn stage_5i_graph_menu_titles_and_f10_show_the_same_dos_preview() {
+    let backend = replay_sheet(
+        &[
+            ("A1", "Jan"),
+            ("A2", "Feb"),
+            ("A3", "Mar"),
+            ("B1", "2"),
+            ("B2", "-3"),
+            ("B3", "4"),
+            ("C1", "3"),
+            ("C2", "2"),
+            ("C3", "+B3+1"),
+        ],
+        concat!(
+            "TEXT:/gtbxA1..A3\nENTER\nTEXT:aB1..B3\nENTER\nTEXT:bC1..C3\nENTER\n",
+            "TEXT:otfQuarterly sales\nENTER\nTEXT:sPlan and actual\nENTER\nTEXT:xQuarter\nENTER\n",
+            "TEXT:yRevenue\nENTER\nTEXT:qqv\nRIGHT\nF10\nTEXT:z\nTEXT:/grv\nESC"
+        ),
+    );
+    let previews: Vec<_> = backend
+        .frames()
+        .iter()
+        .map(|frame| (frame, frame.render_text_lines()))
+        .filter(|(_, lines)| lines[0].starts_with('╔'))
+        .collect();
+    let [(first_frame, first), (_, shortcut), (_, reset)] = previews.as_slice() else {
+        panic!("expected graph menu, F10, and reset preview frames");
+    };
+    assert_eq!(first, shortcut);
+    assert_eq!(first.len(), ROWS);
+    assert!(first.iter().all(|line| line.chars().count() == COLS));
+    assert!(first[0].contains("Bar"));
+    assert!(first[1].contains("Quarterly sales"));
+    assert!(first[2].contains("Plan and actual"));
+    assert!(first[3].contains("Revenue"));
+    assert!(first[4..18].iter().any(|line| line.contains('█')));
+    assert!(first[4..18].iter().any(|line| line.contains('▓')));
+    assert!(first[19].contains("Jan") && first[19].contains("Mar"));
+    assert!(first[20].contains("Quarter"));
+    assert!(first[23].contains("Press any key"));
+    assert!(first[24].ends_with('╝'));
+    assert!(!first_frame.cursor().2);
+    assert!(reset[0].contains("Line"));
+    assert!(reset[12].contains("Set a numeric data range"));
+    assert!(!reset[1].contains("Quarterly sales"));
+    let ready = backend.last_frame().unwrap().render_text_lines();
+    assert!(ready[0].starts_with("A1: 'Jan") && ready[0].ends_with("READY"));
+}
+
+#[test]
+fn stage_5i_graph_type_and_series_menus_switch_the_preview() {
+    let backend = replay_sheet(
+        &[
+            ("A1", "2"),
+            ("A2", "6"),
+            ("B1", "4"),
+            ("B2", "2"),
+            ("C1", "1"),
+            ("C2", "3"),
+        ],
+        concat!(
+            "TEXT:/gtlxA1..A2\nENTER\nTEXT:aB1..B2\nENTER\nTEXT:fC1..C2\nENTER\n",
+            "V\nESC\nTEXT:/gtxv\nESC\nTEXT:/gtsv\nESC\nTEXT:/gtpv"
+        ),
+    );
+    let previews: Vec<_> = backend
+        .frames()
+        .iter()
+        .map(|frame| frame.render_text_lines())
+        .filter(|lines| lines[0].starts_with('╔'))
+        .collect();
+    let [line, xy, stacked, pie] = previews.as_slice() else {
+        panic!("expected four previews from the graph type menu");
+    };
+    assert!(line[0].contains("Line") && line[21].contains("+ F"));
+    assert!(xy[0].contains("XY") && xy[19].contains('2') && xy[19].contains('6'));
+    assert!(stacked[0].contains("Stacked-Bar"));
+    assert!(stacked[4..18].iter().any(|row| row.contains("++++")));
+    assert!(pie[0].contains("Pie") && pie[4].contains("66.7%"));
 }
 
 #[test]

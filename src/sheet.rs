@@ -248,6 +248,43 @@ impl CellContent {
             Self::Formula { source, .. } => source.clone(),
         }
     }
+
+    pub(crate) fn value(&self) -> CalcValue {
+        match self {
+            Self::Number(value) => CalcValue::Number(*value),
+            Self::Label { text, .. } => CalcValue::Text(text.clone()),
+            Self::Formula { cached, .. } => cached.clone(),
+        }
+    }
+
+    fn frozen(&self) -> (Self, Option<Formula>) {
+        match self {
+            Self::Formula { cached, .. } => Self::from_value(cached.clone()),
+            _ => (self.clone(), None),
+        }
+    }
+
+    fn from_value(value: CalcValue) -> (Self, Option<Formula>) {
+        match value {
+            CalcValue::Number(n) => (Self::Number(n), None),
+            CalcValue::Text(text) => (Self::Label { prefix: '\'', text }, None),
+            error => {
+                // WK1 represents worksheet errors as formula results.
+                let source = if error == CalcValue::Na {
+                    "@NA"
+                } else {
+                    "@ERR"
+                };
+                (
+                    Self::Formula {
+                        source: source.to_owned(),
+                        cached: error,
+                    },
+                    Some(Formula::parse(source).unwrap()),
+                )
+            }
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -589,33 +626,7 @@ impl Sheet {
                 let Some(content) = &cell.content else {
                     continue;
                 };
-                let (content, formula) = match content {
-                    CellContent::Formula { cached, .. } => match cached {
-                        CalcValue::Number(n) => (CellContent::Number(*n), None),
-                        CalcValue::Text(text) => (
-                            CellContent::Label {
-                                prefix: '\'',
-                                text: text.clone(),
-                            },
-                            None,
-                        ),
-                        error => {
-                            let source = if *error == CalcValue::Na {
-                                "@NA"
-                            } else {
-                                "@ERR"
-                            };
-                            (
-                                CellContent::Formula {
-                                    source: source.to_owned(),
-                                    cached: error.clone(),
-                                },
-                                Some(Formula::parse(source).unwrap()),
-                            )
-                        }
-                    },
-                    content => (content.clone(), None),
-                };
+                let (content, formula) = content.frozen();
                 cells.push(RelocatedCell {
                     address: Address::new(col, start.row() + index as u16).unwrap(),
                     cell: Cell {
@@ -851,6 +862,108 @@ impl Sheet {
         Ok(())
     }
 
+    pub fn copy_values(
+        &mut self,
+        source: CellRange,
+        target: Address,
+        transpose: bool,
+    ) -> Result<(), ParseError> {
+        let destination = |address: Address| {
+            let col = address.col() - source.first.col();
+            let row = address.row() - source.first.row();
+            let (col, row) = if transpose { (row, col) } else { (col, row) };
+            Address::new(target.col() + col, target.row() + row)
+        };
+        let output = CellRange::new(target, destination(source.last).ok_or(ParseError)?);
+        let cells = self
+            .addresses_in(source)
+            .into_iter()
+            .map(|address| {
+                let mut cell = self.cells[&address].clone();
+                let mut metadata = self.metadata.get(&address).cloned();
+                let mut formula = None;
+                if let Some(content @ CellContent::Formula { .. }) = &cell.content {
+                    let (value, constant_error) = content.frozen();
+                    cell.content = Some(value);
+                    formula = constant_error;
+                    if let Some(meta) = &mut metadata {
+                        meta.tokens = None;
+                        meta.prefix = None;
+                    }
+                }
+                RelocatedCell {
+                    address: destination(address).unwrap(),
+                    cell,
+                    formula,
+                    metadata,
+                }
+            })
+            .collect();
+        self.clear_range(output);
+        self.place(cells);
+        self.after_edit();
+        Ok(())
+    }
+
+    pub fn data_table_one(&mut self, table: CellRange, input: Address) -> Result<(), String> {
+        let (first, last) = table.endpoints();
+        if first.col() == last.col() || first.row() == last.row() {
+            return Err("Table range needs at least two rows and two columns".to_owned());
+        }
+        if table.contains(input) {
+            return Err("Input Cell 1 must be outside the table range".to_owned());
+        }
+        let headers: Vec<_> = (first.col() + 1..=last.col())
+            .map(|col| Address::new(col, first.row()).unwrap())
+            .collect();
+        if let Some(header) = headers
+            .iter()
+            .find(|addr| !self.formulas.contains_key(addr))
+        {
+            return Err(format!("Enter an editable formula in {header}"));
+        }
+
+        let mut results = Vec::new();
+        let original = self.cells.remove(&input);
+        for row in first.row() + 1..=last.row() {
+            let source = Address::new(first.col(), row).unwrap();
+            let value = self
+                .cells
+                .get(&source)
+                .and_then(|cell| cell.content.as_ref());
+            let value = value.map_or(CalcValue::Number(0.0), CellContent::value);
+            let (content, _) = CellContent::from_value(value.clone());
+            // The temporary cell lets sparse range functions see a formerly blank input.
+            self.cells.insert(
+                input,
+                Cell {
+                    content: Some(content),
+                    format: Format::General,
+                },
+            );
+            results.push(formula::calculate_table_row(
+                &self.cells,
+                &self.formulas,
+                &self.names,
+                (input, value),
+                &headers,
+            ));
+        }
+        self.cells.remove(&input);
+        if let Some(original) = original {
+            self.cells.insert(input, original);
+        }
+
+        for (row, values) in (first.row() + 1..=last.row()).zip(results) {
+            for (header, value) in headers.iter().zip(values) {
+                let (content, formula) = CellContent::from_value(value);
+                self.set_content(Address::new(header.col(), row).unwrap(), content, formula);
+            }
+        }
+        self.after_edit();
+        Ok(())
+    }
+
     fn relocate(
         &self,
         from: Address,
@@ -904,19 +1017,36 @@ impl Sheet {
         column: u16,
         descending: bool,
     ) -> Result<(), ParseError> {
-        if !range.contains_column(column) {
+        self.sort_by_keys(range, (column, descending), None)
+    }
+
+    pub fn sort_by_keys(
+        &mut self,
+        range: CellRange,
+        primary: (u16, bool),
+        secondary: Option<(u16, bool)>,
+    ) -> Result<(), ParseError> {
+        if !range.contains_column(primary.0)
+            || secondary.is_some_and(|(col, _)| !range.contains_column(col))
+        {
             return Err(ParseError);
         }
         let first = range.first.row();
         let mut rows: Vec<_> = (first..=range.last.row())
             .map(|row| {
-                let key = SortKey::from(self.cell(Address::new(column, row).unwrap()));
-                (row, key)
+                let key = |col| SortKey::from(self.cell(Address::new(col, row).unwrap()));
+                (row, key(primary.0), secondary.map(|(col, _)| key(col)))
             })
             .collect();
-        rows.sort_by(|(_, a), (_, b)| a.compare(b, descending));
+        rows.sort_by(|(_, a, a_second), (_, b, b_second)| {
+            a.compare(b, primary.1)
+                .then_with(|| match (a_second, b_second, secondary) {
+                    (Some(a), Some(b), Some((_, descending))) => a.compare(b, descending),
+                    _ => Ordering::Equal,
+                })
+        });
         let mut destinations = vec![0; rows.len()];
-        for (index, (old_row, _)) in rows.into_iter().enumerate() {
+        for (index, (old_row, ..)) in rows.into_iter().enumerate() {
             destinations[usize::from(old_row - first)] = first + index as u16;
         }
         let cells = self
@@ -1040,18 +1170,190 @@ mod tests {
     }
 
     fn value(sheet: &Sheet, name: &str) -> CalcValue {
-        match sheet
+        sheet
             .cell(address(name))
             .and_then(|cell| cell.content.as_ref())
-        {
-            Some(CellContent::Number(value)) => CalcValue::Number(*value),
-            Some(CellContent::Formula { cached, .. }) => cached.clone(),
-            cell => panic!("expected numeric content in {name}, got {cell:?}"),
-        }
+            .unwrap_or_else(|| panic!("expected content in {name}"))
+            .value()
     }
 
     fn put(sheet: &mut Sheet, name: &str, input: &str) {
         sheet.enter(address(name), input).unwrap();
+    }
+
+    #[test]
+    fn stage_5i_sort_secondary_breaks_ties_and_preserves_formula_references() {
+        let mut sheet = Sheet::default();
+        for (row, group, rank, label) in [
+            (2, "'Beta", "1", "'first"),
+            (3, "'alpha", "5", "'first tie"),
+            (4, "'ALPHA", "2", "'last"),
+            (5, "'alpha", "5", "'second tie"),
+        ] {
+            put(&mut sheet, &format!("A{row}"), group);
+            put(&mut sheet, &format!("B{row}"), rank);
+            put(&mut sheet, &format!("C{row}"), label);
+            put(&mut sheet, &format!("D{row}"), &format!("+$B{row}+B$2"));
+        }
+        put(&mut sheet, "E1", "+D2");
+        let range = CellRange::parse("A2..D5").unwrap();
+        assert!(
+            sheet
+                .sort_by_keys(range, (0, false), Some((4, true)))
+                .is_err()
+        );
+        assert_eq!(value(&sheet, "A2"), CalcValue::Text("Beta".to_owned()));
+        sheet
+            .sort_by_keys(range, (0, false), Some((1, true)))
+            .unwrap();
+
+        for (row, label) in [
+            (2, "first tie"),
+            (3, "second tie"),
+            (4, "last"),
+            (5, "first"),
+        ] {
+            assert_eq!(
+                value(&sheet, &format!("C{row}")),
+                CalcValue::Text(label.to_owned())
+            );
+            let content = sheet
+                .cell(address(&format!("D{row}")))
+                .unwrap()
+                .content
+                .as_ref()
+                .unwrap();
+            assert_eq!(content.raw(), format!("+$B{row}+B$2"));
+        }
+        assert_eq!(value(&sheet, "E1"), CalcValue::Number(10.0));
+    }
+
+    #[test]
+    fn stage_5i_range_value_snapshots_overlap_and_manual_caches() {
+        let mut sheet = Sheet::default();
+        put(&mut sheet, "A1", "2");
+        put(&mut sheet, "B1", "+A1*2");
+        put(&mut sheet, "C1", "+\"N=\"&@STRING(B1,0)");
+        put(&mut sheet, "E1", "99");
+        sheet.set_format(address("B1"), Format::Currency(2));
+        sheet.set_recalculation(Recalculation::Manual);
+        put(&mut sheet, "A1", "10");
+        sheet
+            .copy_values(CellRange::parse("A1..D1").unwrap(), address("B1"), false)
+            .unwrap();
+        sheet.calculate();
+
+        assert_eq!(value(&sheet, "B1"), CalcValue::Number(10.0));
+        assert_eq!(
+            sheet.cell(address("C1")),
+            Some(&Cell {
+                content: Some(CellContent::Number(4.0)),
+                format: Format::Currency(2),
+            })
+        );
+        assert_eq!(
+            sheet.cell(address("D1")).unwrap().content,
+            Some(CellContent::Label {
+                prefix: '\'',
+                text: "N=4".to_owned(),
+            })
+        );
+        assert!(sheet.cell(address("E1")).is_none());
+    }
+
+    #[test]
+    fn stage_5i_transpose_moves_formats_and_freezes_formula_results() {
+        let mut sheet = Sheet::default();
+        put(&mut sheet, "A1", "^Café");
+        put(&mut sheet, "B1", "4");
+        put(&mut sheet, "C1", "+B1+1");
+        put(&mut sheet, "A2", "@UPPER(A1)");
+        put(&mut sheet, "C2", "@NA");
+        sheet.set_format(address("B2"), Format::Percent(0));
+        let source = CellRange::parse("A1..C2").unwrap();
+        assert!(sheet.copy_values(source, address("IV8191"), true).is_err());
+        assert!(sheet.cell(address("IV8191")).is_none());
+        sheet.copy_values(source, address("E2"), true).unwrap();
+        put(&mut sheet, "B1", "9");
+
+        assert_eq!(value(&sheet, "C1"), CalcValue::Number(10.0));
+        assert_eq!(
+            sheet
+                .cell(address("E2"))
+                .unwrap()
+                .content
+                .as_ref()
+                .unwrap()
+                .raw(),
+            "^Café"
+        );
+        assert_eq!(value(&sheet, "F2"), CalcValue::Text("CAFÉ".to_owned()));
+        assert_eq!(value(&sheet, "E3"), CalcValue::Number(4.0));
+        assert_eq!(
+            sheet.cell(address("F3")),
+            Some(&Cell {
+                content: None,
+                format: Format::Percent(0)
+            })
+        );
+        assert_eq!(value(&sheet, "E4"), CalcValue::Number(5.0));
+        assert_eq!(value(&sheet, "F4"), CalcValue::Na);
+    }
+
+    #[test]
+    fn stage_5i_table_uses_each_scenario_for_direct_and_range_dependencies() {
+        let mut sheet = Sheet::default();
+        for (cell, input) in [
+            ("E2", "5"),
+            ("E3", "@SUM(E1..E2)"),
+            ("B1", "+E3*2"),
+            ("C1", "@IF(@ISSTRING(E1),E1,@STRING(E1,0))"),
+            ("A2", "2"),
+            ("A3", "4"),
+            ("A4", "trial"),
+            ("D2", "+B2+1"),
+        ] {
+            put(&mut sheet, cell, input);
+        }
+        let range = CellRange::parse("A1..C4").unwrap();
+        assert!(sheet.data_table_one(range, address("C2")).is_err());
+        assert_eq!(value(&sheet, "B1"), CalcValue::Number(10.0));
+        sheet.data_table_one(range, address("E1")).unwrap();
+        assert!(sheet.cell(address("E1")).is_none());
+        assert_eq!(value(&sheet, "E3"), CalcValue::Number(5.0));
+        assert_eq!(value(&sheet, "B2"), CalcValue::Number(14.0));
+        assert_eq!(value(&sheet, "B3"), CalcValue::Number(18.0));
+        assert_eq!(value(&sheet, "B4"), CalcValue::Number(10.0));
+        assert_eq!(value(&sheet, "C2"), CalcValue::Text("2".to_owned()));
+        assert_eq!(value(&sheet, "C4"), CalcValue::Text("trial".to_owned()));
+        assert_eq!(value(&sheet, "D2"), CalcValue::Number(15.0));
+        put(&mut sheet, "E2", "12");
+        assert_eq!(value(&sheet, "B1"), CalcValue::Number(24.0));
+        assert_eq!(value(&sheet, "B2"), CalcValue::Number(14.0));
+    }
+
+    #[test]
+    fn stage_5i_table_preserves_original_input_formula_with_manual_recalculation() {
+        let mut sheet = Sheet::default();
+        put(&mut sheet, "E1", "+E2+3");
+        put(&mut sheet, "E2", "6");
+        put(&mut sheet, "B1", "+10/E1");
+        put(&mut sheet, "A2", "0");
+        put(&mut sheet, "A3", "2");
+        sheet.set_recalculation(Recalculation::Manual);
+        put(&mut sheet, "E2", "7");
+        sheet
+            .data_table_one(CellRange::parse("A1..B3").unwrap(), address("E1"))
+            .unwrap();
+
+        assert_eq!(value(&sheet, "E1"), CalcValue::Number(9.0));
+        assert_eq!(value(&sheet, "B2"), CalcValue::Err);
+        assert_eq!(value(&sheet, "B3"), CalcValue::Number(5.0));
+        assert!(sheet.calculation_pending());
+        sheet.calculate();
+        assert_eq!(value(&sheet, "E1"), CalcValue::Number(10.0));
+        assert_eq!(value(&sheet, "B1"), CalcValue::Number(1.0));
+        assert_eq!(value(&sheet, "B2"), CalcValue::Err);
     }
 
     #[test]

@@ -1096,6 +1096,20 @@ pub(crate) fn recalculate(
     (calculator.cached, calculator.circular)
 }
 
+pub(crate) fn calculate_table_row(
+    cells: &BTreeMap<Address, Cell>,
+    formulas: &BTreeMap<Address, Formula>,
+    names: &Names,
+    input: (Address, CalcValue),
+    headers: &[Address],
+) -> Vec<CalcValue> {
+    let mut calculator = Calculator::new(cells, formulas, names, HashMap::from([input]));
+    headers
+        .iter()
+        .map(|&header| calculator.run(Task::Visit(header)))
+        .collect()
+}
+
 struct Calculator<'a> {
     cells: &'a BTreeMap<Address, Cell>,
     formulas: &'a BTreeMap<Address, Formula>,

@@ -18,7 +18,9 @@ use crate::sheet::{
     Recalculation, Sheet, WorksheetTitles, range_name,
 };
 
+mod graph;
 mod worksheet_macro;
+use graph::{GraphSettings, GraphTitle, GraphType};
 use worksheet_macro::MacroRun;
 
 const HEADING: usize = 3;
@@ -51,6 +53,7 @@ pub struct Session {
     error: Option<String>,
     sort: SortSettings,
     query: Query,
+    graph: GraphSettings,
     macro_run: Option<MacroRun>,
     print: PrintSettings,
     print_file: Option<PrintFile>,
@@ -74,6 +77,7 @@ impl Session {
             error: None,
             sort: SortSettings::default(),
             query: Query::default(),
+            graph: GraphSettings::default(),
             macro_run: None,
             print: PrintSettings::default(),
             print_file: None,
@@ -96,6 +100,10 @@ impl Session {
     }
 
     fn key(&mut self, key: KeyEvent) {
+        if matches!(self.mode, Mode::Graph) {
+            self.close_menu();
+            return;
+        }
         if key.modifiers.ctrl && matches!(key.code, KeyCode::Char('c' | 'C')) {
             self.close_menu();
             self.error = None;
@@ -136,6 +144,7 @@ impl Session {
             Mode::Input(entry) => self.input_key(entry, key.code),
             Mode::Files(files) => self.files_key(files, key.code),
             Mode::QueryFind(results) => self.query_find_key(results, key.code),
+            Mode::Graph => unreachable!(),
         }
     }
 
@@ -173,6 +182,7 @@ impl Session {
                     self.notice = "CALC".to_owned();
                 }
             }
+            F(10) => self.mode = Mode::Graph,
             Esc => self.range_anchor = None,
             Delete => {
                 self.modified |= self.sheet.cell(self.address).is_some();
@@ -367,6 +377,7 @@ impl Session {
             }
             KeyCode::Right => menu.selected = (menu.selected + 1) % menu.items.len(),
             KeyCode::Enter => self.choose_menu_item(),
+            KeyCode::F(10) => self.mode = Mode::Graph,
             KeyCode::Char('.') if std::ptr::eq(menu.items, RANGE) => {
                 self.prompt(Prompt::Selection);
             }
@@ -382,7 +393,7 @@ impl Session {
                     self.mode = Mode::Ready;
                 }
             }
-            KeyCode::Char(ch) if ch.is_ascii_alphabetic() => {
+            KeyCode::Char(ch) if ch.is_ascii_alphanumeric() => {
                 if let Some(index) = menu
                     .items
                     .iter()
@@ -421,6 +432,7 @@ impl Session {
                 self.file = None;
                 self.sort = SortSettings::default();
                 self.query = Query::default();
+                self.graph = GraphSettings::default();
                 self.print = PrintSettings::default();
                 self.navigate(KeyCode::Home);
                 self.finish_change();
@@ -449,7 +461,8 @@ impl Session {
                 self.notice = "Sort settings reset".to_owned();
             }
             Action::SortDirection(descending) => {
-                self.sort.key = self.sort.pending_key.take().map(|col| (col, descending));
+                let (slot, col) = self.sort.pending_key.take().unwrap();
+                self.sort.keys[slot as usize] = Some((col, descending));
                 self.menus.pop();
             }
             Action::SortGo => match self.sort_rows() {
@@ -476,6 +489,15 @@ impl Session {
                 Ok(records) => self.show_query_result(FindResults { records, index: 0 }),
                 Err(error) => self.error = Some(error),
             },
+            Action::GraphType(kind) => {
+                self.graph.kind = kind;
+                self.menus.pop();
+            }
+            Action::GraphReset => {
+                self.graph = GraphSettings::default();
+                self.notice = "Graph settings reset".to_owned();
+            }
+            Action::GraphView => self.mode = Mode::Graph,
             Action::PrintPrinter => {
                 self.menus.push(MenuCursor::new(PRINT_PRINTER));
                 self.notice = "Hardware printer output is out of scope".to_owned();
@@ -544,6 +566,18 @@ impl Session {
                 .range
                 .or_else(|| self.range_anchor.map(|_| self.active_range()))
                 .map_or_else(String::new, |range| range.to_string()),
+            Prompt::SortKey(slot) => self.sort.keys[slot as usize]
+                .map_or_else(String::new, |(col, _)| {
+                    Address::new(col, 0).unwrap().column_name()
+                }),
+            Prompt::ValueSource { .. } => self.active_range().to_string(),
+            Prompt::TableRange => self
+                .range_anchor
+                .map_or_else(String::new, |_| self.active_range().to_string()),
+            Prompt::GraphRange(series) => self.graph.ranges[series]
+                .or_else(|| self.range_anchor.map(|_| self.active_range()))
+                .map_or_else(String::new, |range| range.to_string()),
+            Prompt::GraphTitle(title) => self.graph.titles[title as usize].clone(),
             Prompt::PrintRange => self
                 .print
                 .range
@@ -584,6 +618,11 @@ impl Session {
         let arrow = is_arrow(code);
         let pointing = entry.point.is_some();
         if (arrow && (pointing || entry.expects_point())) || (pointing && code == Char('.')) {
+            if entry.replace_on_type {
+                entry.text.clear();
+                entry.cursor = 0;
+                entry.replace_on_type = false;
+            }
             let point = entry.point.get_or_insert(Point {
                 origin: (self.address, self.left, self.top),
                 anchor: None,
@@ -786,6 +825,45 @@ impl Session {
                 self.transfer(self.active_range(), &text, moving)?;
             }
             Prompt::TransferTo { moving, source } => self.transfer(source, &text, moving)?,
+            Prompt::ValueSource { transpose } => {
+                let source = self.resolve_range(&text)?;
+                let destination = if transpose {
+                    String::new()
+                } else {
+                    source.endpoints().0.to_string()
+                };
+                return Ok(Mode::Input(Entry::prefilled(
+                    Prompt::ValueTo { transpose, source },
+                    &destination,
+                )));
+            }
+            Prompt::ValueTo { transpose, source } => {
+                let target = self.resolve_range(&text)?.endpoints().0;
+                self.sheet
+                    .copy_values(source, target, transpose)
+                    .map_err(|_| "Destination extends beyond the worksheet".to_owned())?;
+                self.select(target);
+                self.modified = true;
+                self.range_anchor = None;
+            }
+            Prompt::TableRange => {
+                let table = self.resolve_range(&text)?;
+                let (first, last) = table.endpoints();
+                if first.col() == last.col() || first.row() == last.row() {
+                    return Err("Table range needs at least two rows and two columns".to_owned());
+                }
+                return Ok(Mode::Input(Entry::new(Prompt::TableInput(table), "")));
+            }
+            Prompt::TableInput(table) => {
+                let (first, last) = self.resolve_range(&text)?.endpoints();
+                if first != last {
+                    return Err("Input Cell 1 must be a single cell".to_owned());
+                }
+                self.sheet.data_table_one(table, first)?;
+                self.modified = true;
+                self.range_anchor = None;
+                self.notice = "Calculated data table".to_owned();
+            }
             Prompt::Selection => {
                 let (first, last) = parse_range(&text)?.endpoints();
                 self.range_anchor = Some(first);
@@ -851,11 +929,15 @@ impl Session {
                 return Ok(Mode::Menu);
             }
             Prompt::SortRange => {
-                self.sort.range = Some(parse_range(&text)?);
+                self.sort.range = Some(self.resolve_range(&text)?);
                 return Ok(Mode::Menu);
             }
-            Prompt::SortKey => {
+            Prompt::SortKey(slot) => {
                 let parts: Vec<_> = text.split_whitespace().collect();
+                if parts.is_empty() && matches!(slot, SortKeySlot::Secondary) {
+                    self.sort.keys[slot as usize] = None;
+                    return Ok(Mode::Menu);
+                }
                 let [key, args @ ..] = parts.as_slice() else {
                     return Err("Enter a key column from A to IV".to_owned());
                 };
@@ -865,15 +947,34 @@ impl Session {
                     .col();
                 match args {
                     [] => {
-                        self.sort.pending_key = Some(col);
+                        self.sort.pending_key = Some((slot, col));
                         self.menus.push(MenuCursor::new(SORT_ORDER));
                     }
                     [order] if order.eq_ignore_ascii_case("a") => {
-                        self.sort.key = Some((col, false))
+                        self.sort.keys[slot as usize] = Some((col, false));
                     }
-                    [order] if order.eq_ignore_ascii_case("d") => self.sort.key = Some((col, true)),
+                    [order] if order.eq_ignore_ascii_case("d") => {
+                        self.sort.keys[slot as usize] = Some((col, true));
+                    }
                     _ => return Err("Enter A for ascending or D for descending".to_owned()),
                 }
+                return Ok(Mode::Menu);
+            }
+            Prompt::GraphRange(series) => {
+                self.graph.ranges[series] = if text.trim().is_empty() {
+                    None
+                } else {
+                    let range = self.resolve_range(&text)?;
+                    let (first, last) = range.endpoints();
+                    if first.col() != last.col() && first.row() != last.row() {
+                        return Err("Graph ranges must be a single row or column".to_owned());
+                    }
+                    Some(range)
+                };
+                return Ok(Mode::Menu);
+            }
+            Prompt::GraphTitle(title) => {
+                self.graph.titles[title as usize] = text;
                 return Ok(Mode::Menu);
             }
         }
@@ -907,15 +1008,16 @@ impl Session {
             .sort
             .range
             .ok_or_else(|| "Set Data-Range before sorting".to_owned())?;
-        let (col, descending) = self
-            .sort
-            .key
-            .ok_or_else(|| "Set Primary-Key before sorting".to_owned())?;
-        if !range.contains_column(col) {
+        let [primary, secondary] = self.sort.keys;
+        let primary = primary.ok_or_else(|| "Set Primary-Key before sorting".to_owned())?;
+        if !range.contains_column(primary.0) {
             return Err("Primary-Key must be inside Data-Range".to_owned());
         }
+        if secondary.is_some_and(|(col, _)| !range.contains_column(col)) {
+            return Err("Secondary-Key must be inside Data-Range".to_owned());
+        }
         self.sheet
-            .sort(range, col, descending)
+            .sort_by_keys(range, primary, secondary)
             .map_err(|error| error.to_string())?;
         self.notice = "Sorted".to_owned();
         Ok(())
@@ -965,6 +1067,7 @@ impl Session {
                             self.range_anchor = None;
                             self.sort = SortSettings::default();
                             self.query = Query::default();
+                            self.graph = GraphSettings::default();
                             self.print = PrintSettings::default();
                             self.navigate(Home);
                             self.close_menu();
@@ -997,6 +1100,11 @@ impl Session {
     fn screen(&self) -> ScreenBuffer {
         let mut screen = ScreenBuffer::new(CodePage::Cp437);
         screen.clear(TEXT);
+        screen.set_cursor_visible(false);
+        if matches!(self.mode, Mode::Graph) {
+            self.graph.draw(&self.sheet, &mut screen);
+            return screen;
+        }
         self.draw_status(&mut screen);
         self.draw_control_panel(&mut screen);
         if let Mode::Files(files) = &self.mode {
@@ -1004,7 +1112,6 @@ impl Session {
         } else {
             self.draw_grid(&mut screen);
         }
-        screen.set_cursor_visible(false);
         if let Mode::Input(entry) = &self.mode
             && self.error.is_none()
         {
@@ -1025,6 +1132,7 @@ impl Session {
                 Mode::Input(entry) => entry.prompt.mode(),
                 Mode::Files(_) => "FILES",
                 Mode::QueryFind(_) => "FIND",
+                Mode::Graph => unreachable!(),
             }
         };
         let cell = self.sheet.cell(self.address);
@@ -1235,8 +1343,14 @@ impl QueryRange {
 #[derive(Default)]
 struct SortSettings {
     range: Option<CellRange>,
-    key: Option<(u16, bool)>,
-    pending_key: Option<u16>,
+    keys: [Option<(u16, bool)>; 2],
+    pending_key: Option<(SortKeySlot, u16)>,
+}
+
+#[derive(Clone, Copy)]
+enum SortKeySlot {
+    Primary,
+    Secondary,
 }
 
 #[derive(Default)]
@@ -1247,6 +1361,7 @@ enum Mode {
     Input(Entry),
     Files(FilePicker),
     QueryFind(FindResults),
+    Graph,
 }
 
 #[derive(Clone, Copy)]
@@ -1263,6 +1378,8 @@ enum Prompt {
     Decimals(DecimalFormat),
     Transfer { moving: bool },
     TransferTo { moving: bool, source: CellRange },
+    ValueSource { transpose: bool },
+    ValueTo { transpose: bool, source: CellRange },
     Selection,
     Save,
     PrintFilename,
@@ -1271,7 +1388,11 @@ enum Prompt {
     PrintFooter,
     PrintMargin(Margin),
     SortRange,
-    SortKey,
+    SortKey(SortKeySlot),
+    TableRange,
+    TableInput(CellRange),
+    GraphRange(usize),
+    GraphTitle(GraphTitle),
     NameCreate,
     NameRange,
     NameDelete,
@@ -1331,6 +1452,8 @@ impl Prompt {
             Self::Decimals(_) => "Number of decimal places (0 to 15). Enter accepts, Esc cancels.",
             Self::Transfer { .. } => "Enter a destination cell or type a source range first.",
             Self::TransferTo { .. } => "Enter the top-left destination cell.",
+            Self::ValueSource { .. } => "From. Enter the source cell or range.",
+            Self::ValueTo { .. } => "To. Enter the top-left destination cell.",
             Self::Selection => "Enter a cell or range to select, such as A1..C4.",
             Self::Save => "Enter a WK1 filename to save.",
             Self::PrintFilename => "Enter a report filename. The default extension is .prn.",
@@ -1349,7 +1472,11 @@ impl Prompt {
             Self::PrintMargin(Margin::Bottom) => "Enter the bottom margin in lines.",
             Self::PrintMargin(Margin::PageLength) => "Enter the page length in lines.",
             Self::SortRange => "Enter the data range, such as A2..C5.",
-            Self::SortKey => "Enter a column, optionally followed by A or D, such as B D.",
+            Self::SortKey(_) => "Enter a column, optionally followed by A or D, such as B D.",
+            Self::TableRange => "Table Range. Enter the range with input values and formulas.",
+            Self::TableInput(_) => "Input Cell 1. Enter the variable cell outside the table range.",
+            Self::GraphRange(_) => "Enter a single row or column of graph data.",
+            Self::GraphTitle(_) => "Enter the title text.",
         }
     }
 }
@@ -1420,6 +1547,18 @@ impl Entry {
     }
 
     fn expects_point(&self) -> bool {
+        if matches!(
+            self.prompt,
+            Prompt::ValueSource { .. }
+                | Prompt::ValueTo { .. }
+                | Prompt::SortRange
+                | Prompt::SortKey(_)
+                | Prompt::TableRange
+                | Prompt::TableInput(_)
+                | Prompt::GraphRange(_)
+        ) {
+            return !self.changed;
+        }
         if !matches!(self.prompt, Prompt::Cell(EntryMode::Value)) {
             return false;
         }
@@ -1561,6 +1700,9 @@ enum Action {
     SortReset,
     SortDirection(bool),
     SortGo,
+    GraphType(GraphType),
+    GraphReset,
+    GraphView,
     NameReset,
     QueryReset,
     QueryExtract,
@@ -1631,7 +1773,11 @@ const ROOT: &[MenuItem] = &[
         "Column  Global  Erase  Titles",
         Action::Submenu(WORKSHEET),
     ),
-    MenuItem::new("Range", "Erase  Format  Label", Action::Submenu(RANGE)),
+    MenuItem::new(
+        "Range",
+        "Erase  Format  Label  Name  Value  Transpose",
+        Action::Submenu(RANGE),
+    ),
     MenuItem::new(
         "Copy",
         "Copy a cell or range to a destination.",
@@ -1800,6 +1946,16 @@ static RANGE: &[MenuItem] = &[
         "Name",
         "Create  Delete  Reset  Labels",
         Action::Submenu(RANGE_NAME),
+    ),
+    MenuItem::new(
+        "Value",
+        "Copy the current values of a range.",
+        Action::Prompt(Prompt::ValueSource { transpose: false }),
+    ),
+    MenuItem::new(
+        "Transpose",
+        "Swap rows and columns while copying the current values of a range.",
+        Action::Prompt(Prompt::ValueSource { transpose: true }),
     ),
 ];
 
@@ -1996,20 +2152,101 @@ const PRINT_CLEAR: &[MenuItem] = &[
 ];
 
 const GRAPH: &[MenuItem] = &[
-    MenuItem::unavailable("Type"),
-    MenuItem::unavailable("X"),
-    MenuItem::unavailable("A"),
-    MenuItem::unavailable("B"),
-    MenuItem::unavailable("C"),
-    MenuItem::unavailable("D"),
-    MenuItem::unavailable("E"),
-    MenuItem::unavailable("F"),
-    MenuItem::unavailable("Reset"),
-    MenuItem::unavailable("View"),
+    MenuItem::new(
+        "Type",
+        "Line  Bar  XY  Stacked-Bar  Pie",
+        Action::Submenu(GRAPH_TYPE),
+    ),
+    MenuItem::new(
+        "X",
+        "Set category labels or numeric X values for XY.",
+        Action::Prompt(Prompt::GraphRange(0)),
+    ),
+    graph_series("A", 1),
+    graph_series("B", 2),
+    graph_series("C", 3),
+    graph_series("D", 4),
+    graph_series("E", 5),
+    graph_series("F", 6),
+    MenuItem::new("Reset", "Restore all graph defaults.", Action::GraphReset),
+    MenuItem::new(
+        "View",
+        "Display the current graph. Press any key to return.",
+        Action::GraphView,
+    ),
     MenuItem::unavailable("Save"),
-    MenuItem::unavailable("Options"),
+    MenuItem::new("Options", "Titles  Quit", Action::Submenu(GRAPH_OPTIONS)),
     MenuItem::unavailable("Name"),
     MenuItem::new("Quit", "Return to the worksheet.", Action::Cancel),
+];
+
+const fn graph_series(name: &'static str, index: usize) -> MenuItem {
+    MenuItem::new(
+        name,
+        "Set the numeric data for this series.",
+        Action::Prompt(Prompt::GraphRange(index)),
+    )
+}
+
+const GRAPH_TYPE: &[MenuItem] = &[
+    MenuItem::new(
+        "Line",
+        "Connect values by category.",
+        Action::GraphType(GraphType::Line),
+    ),
+    MenuItem::new(
+        "Bar",
+        "Draw adjacent bars for each category.",
+        Action::GraphType(GraphType::Bar),
+    ),
+    MenuItem::new(
+        "XY",
+        "Plot each series against the numeric X range.",
+        Action::GraphType(GraphType::Xy),
+    ),
+    MenuItem::new(
+        "Stacked-Bar",
+        "Stack series values by category.",
+        Action::GraphType(GraphType::StackedBar),
+    ),
+    MenuItem::new(
+        "Pie",
+        "Draw slices from positive values in series A.",
+        Action::GraphType(GraphType::Pie),
+    ),
+];
+
+const GRAPH_OPTIONS: &[MenuItem] = &[
+    MenuItem::new(
+        "Titles",
+        "First  Second  X-Axis  Y-Axis",
+        Action::Submenu(GRAPH_TITLES),
+    ),
+    MenuItem::new("Quit", "Return to Graph.", Action::Back),
+];
+
+const GRAPH_TITLES: &[MenuItem] = &[
+    MenuItem::new(
+        "First",
+        "Set the first title line.",
+        Action::Prompt(Prompt::GraphTitle(GraphTitle::First)),
+    ),
+    MenuItem::new(
+        "Second",
+        "Set the second title line.",
+        Action::Prompt(Prompt::GraphTitle(GraphTitle::Second)),
+    ),
+    MenuItem::new(
+        "X-Axis",
+        "Set the horizontal axis title.",
+        Action::Prompt(Prompt::GraphTitle(GraphTitle::X)),
+    ),
+    MenuItem::new(
+        "Y-Axis",
+        "Set the vertical axis title.",
+        Action::Prompt(Prompt::GraphTitle(GraphTitle::Y)),
+    ),
+    MenuItem::new("Quit", "Return to Graph Options.", Action::Back),
 ];
 
 const DATA: &[MenuItem] = &[
@@ -2023,7 +2260,7 @@ const DATA: &[MenuItem] = &[
         "Sort worksheet rows by a key column.",
         Action::Submenu(SORT),
     ),
-    MenuItem::unavailable("Table"),
+    MenuItem::new("Table", "1  2", Action::Submenu(DATA_TABLE)),
     MenuItem::unavailable("Distribution"),
     MenuItem::new(
         "Fill",
@@ -2032,6 +2269,15 @@ const DATA: &[MenuItem] = &[
     ),
     MenuItem::unavailable("Matrix"),
     MenuItem::unavailable("Parse"),
+];
+
+const DATA_TABLE: &[MenuItem] = &[
+    MenuItem::new(
+        "1",
+        "Calculate a table for one input cell.",
+        Action::Prompt(Prompt::TableRange),
+    ),
+    MenuItem::unavailable("2"),
 ];
 
 const QUERY: &[MenuItem] = &[
@@ -2073,7 +2319,12 @@ const SORT: &[MenuItem] = &[
     MenuItem::new(
         "Primary-Key",
         "Set the key column and sort direction.",
-        Action::Prompt(Prompt::SortKey),
+        Action::Prompt(Prompt::SortKey(SortKeySlot::Primary)),
+    ),
+    MenuItem::new(
+        "Secondary-Key",
+        "Set an optional key to break primary order ties.",
+        Action::Prompt(Prompt::SortKey(SortKeySlot::Secondary)),
     ),
     MenuItem::new("Reset", "Clear the sort settings.", Action::SortReset),
     MenuItem::new("Go", "Sort the data range.", Action::SortGo),

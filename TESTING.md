@@ -25,6 +25,7 @@ Run individual workflows from the repository root.
 | Data Fill across rows and columns | `cargo test --test interactive data_fill` |
 | Data Query Extract and Find with AND and OR criteria | `cargo test --workspace data_query` |
 | Stage 4F functions, WK1 opcodes and settings, pinned titles, and F9 | `cargo test --workspace stage_4f` |
+| Stage 5I two-key sort, value copy, transpose, sensitivity tables, and graph preview | `cargo test --workspace stage_5i` |
 
 ## Terminal check
 
@@ -67,10 +68,19 @@ cd fixtures
 - Enter `Corner` in A1, move to B2, and type `/WTB`. Press PgDn and Tab. Row 1 and column A stay visible as the rest of the grid scrolls. Type `/WTC` to release the titles, or save and retrieve the workbook to verify that the titles persist.
 - Enter `9` in A1 and `@SQRT(A1)` in B1. Type `/WGRM` and replace A1 with `49`. B1 still displays 3 and the status line displays `CALC`. Press F9 to display 7 and clear the indicator. Type `/WGRA` to resume automatic calculation.
 
+## Stage 5I terminal checks
+
+- Enter `East 2`, `West 9`, and `East 4` in A1..B3, with labels and values in separate cells. Sort A1..B3 with Primary-Key A Ascending and Secondary-Key B Descending. Go places `East 4` before `East 2` and `West 9` last.
+- Put 3 in A1 and `+A1*2` in B1. Use `/RV` to copy A1..B1 to D1, then `/RT` to transpose A1..B1 to D3. Change A1 to 8 and check that E1 and D4 still show 6 while B1 shows 16.
+- With `+E1*E1` in B1, `+E1+10` in C1, 2 in A2, and 4 in A3, type `/DT1`, enter `A1..C3`, then enter `E1`. B2..C3 shows `4 12` and `16 14`. E1 retains its original contents.
+- With labels in A1..A3 and numbers in B1..B3, type `/GTB` for Bar. Set X to A1..A3 and A to B1..B3. Under Options → Titles, set First, then return to Graph and select View. Check the title, labels, and bars. Press any key and then F10 to reopen the same preview.
+
 ## Scope and evidence
 
-Stage 2E (B-P3) covers WK1 `0x0406` calculation and import, string formulas and their stored results, and formatted `/Print File` output. Unsupported formulas retain their raw tokens and cached values through save. Print replay covers CP437 and CRLF output, alignment, pagination, print settings, existing-file handling, filename scope, and preservation of an existing report when rendering fails. Stage 3E adds sheet names, label macros, Data Fill, and Data Query for the DOS Release 2.3 target. Unit tests and headless replays cover these workflows using synthetic inputs. Hardware output, later workbook formats, and execution of `/Graph` and `/System` remain outside scope. [WK1 record and opcode profile](specs/wk1.md) · [Print File limits](README.md#compatibility-and-limits)
+Stage 2E (B-P3) covers WK1 `0x0406` calculation and import, string formulas and their stored results, and formatted `/Print File` output. Unsupported formulas retain their raw tokens and cached values through save. Print replay covers CP437 and CRLF output, alignment, pagination, print settings, existing-file handling, filename scope, and preservation of an existing report when rendering fails. Stage 3E adds sheet names, label macros, Data Fill, and Data Query for the DOS Release 2.3 target. Unit tests and headless replays cover these workflows using synthetic inputs. [WK1 record and opcode profile](specs/wk1.md) · [Print File limits](README.md#compatibility-and-limits)
 
 Stage 4F adds the documented formula families, pinned titles, and manual recalculation for the DOS Release 2.3 target. Tests use synthetic inputs and the shared terminal replay. Formula and menu behavior has comparison evidence from the published Release 3 manual. WK1 opcodes and worksheet settings have comparison evidence from public format references and reader code. Native DOS Release 2.3 execution and interchange for Stage 4F remain unverified. [WK1 profile](specs/wk1.md) · [Lotus 1-2-3 Release 3 Reference Manual](https://archive.org/details/lotus-1-2-3-release-3-reference-manual-1989)
+
+Stage 5I has implementation-only evidence from synthetic unit tests and headless replays for the DOS Release 2.3 target. The published Release 3 reference provides comparison evidence for the secondary sort key, current-value copies, transpose, single-input table layout, and graph workflow. The CP437 chart renderer is specific to the terminal implementation. Native Release 2.3 comparison remains unverified for these commands. [Lotus 1-2-3 Release 3 Reference Manual](https://archive.org/details/lotus-1-2-3-release-3-reference-manual-1989)
 
 The on-disk layout tests use synthetic inputs and public format references. Selected numeric WK1 formula cache cases have reference comparisons for the DOS Release 2.x profile. Stage 2E and Stage 3E workflows have implementation-only evidence from replay. The Stage 3E NAME payload and absolute RPN coordinates have public reader comparison evidence. Native Release 2.3 execution and round-trip interchange for these workflows remain unverified. The published Release 3 reference describes the string functions, string concatenation, and formatted print settings used for comparison. [Lotus 1-2-3 Release 3 Reference Manual](https://archive.org/details/lotus-1-2-3-release-3-reference-manual-1989) · [Foundation conformance and CI plan](https://github.com/heritageware/foundation/blob/main/CONFORMANCE.md)
