@@ -1,6 +1,8 @@
 use std::path::Path;
 use std::process::Command;
 
+use heritage_lotus123::formula::CalcValue;
+use heritage_lotus123::sheet::{Address, CellContent, Sheet};
 use heritage_lotus123::wk1::{Cell, Error, FormulaCache, Value, Worksheet};
 
 const DEMO: &[u8] = include_bytes!("../fixtures/demo.wk1");
@@ -169,6 +171,53 @@ fn reads_formula_cache_bits_and_opaque_tokens() {
         }
     );
     assert_eq!(FormulaCache::from_bits(bits), FormulaCache::Binary64(bits));
+}
+
+#[test]
+fn pairs_only_adjacent_string_records_at_the_formula_address() {
+    fn push_record(file: &mut Vec<u8>, opcode: u16, payload: &[u8]) {
+        file.extend(opcode.to_le_bytes());
+        file.extend((payload.len() as u16).to_le_bytes());
+        file.extend(payload);
+    }
+
+    let mut bytes = DEMO[..6].to_vec();
+    let mut formula = vec![0x71, 0, 0, 0, 0];
+    formula.extend(0x7ff0_0000_0000_0000_u64.to_le_bytes());
+    formula.extend([2, 0, 0xff, 3]);
+    push_record(&mut bytes, 0x10, &formula);
+    push_record(&mut bytes, 0x21, b"\x71\0\0\0\0Caf\x82\0");
+    formula[1] = 1;
+    push_record(&mut bytes, 0x10, &formula);
+    push_record(&mut bytes, 0x21, b"\x71\x02\0\0\0Wrong column\0");
+    formula[1] = 2;
+    push_record(&mut bytes, 0x10, &formula);
+    push_record(&mut bytes, 0x21, b"\x71\x02\0\0\0Missing terminator");
+    formula[1] = 3;
+    push_record(&mut bytes, 0x10, &formula);
+    push_record(&mut bytes, 0x12, b"intervening record");
+    push_record(&mut bytes, 0x21, b"\x71\x03\0\0\0Too late\0");
+    formula[1] = 4;
+    push_record(&mut bytes, 0x10, &formula);
+    push_record(&mut bytes, 0x33, b"\x71\x04\0\0\0\0");
+    push_record(&mut bytes, 1, &[]);
+
+    let worksheet = Worksheet::parse(&bytes).unwrap();
+    assert_eq!(worksheet.cells().len(), 5);
+    assert_eq!(worksheet.skipped_count(), 6);
+    assert_eq!(worksheet.formula_text(0), Some(b"Caf\x82".as_slice()));
+    for index in 1..4 {
+        assert_eq!(worksheet.formula_text(index), None);
+    }
+    assert_eq!(worksheet.formula_text(4), Some(b"".as_slice()));
+    let sheet = Sheet::from_wk1(&worksheet);
+    let cache = |col| match &sheet.cell(Address::new(col, 0).unwrap()).unwrap().content {
+        Some(CellContent::Formula { cached, .. }) => cached,
+        other => panic!("Expected a formula, got {other:?}"),
+    };
+    assert_eq!(cache(0), &CalcValue::Text("Café".to_owned()));
+    assert_eq!(cache(1), &CalcValue::Err);
+    assert_eq!(cache(4), &CalcValue::Text(String::new()));
 }
 
 #[test]

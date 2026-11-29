@@ -570,3 +570,185 @@ fn file_save_writes_cp437_labels_numbers_and_formatted_blanks() {
     );
     assert_eq!(fs::read(workspace.0.join("typed.wk1")).unwrap(), bytes);
 }
+
+#[test]
+fn string_formulas_recalculate_in_the_grid_and_round_trip_through_file_save() {
+    let workspace = Workspace::new();
+    let setup = concat!(
+        "TEXT:/wcs\nTEXT:12\nENTER\n",
+        "TEXT:plum\nRIGHT\nTEXT:12.5\nENTER\nHOME\nDOWN\n",
+        "TEXT:+\"Item: \"&A1\nDOWN\nTEXT:@UPPER(A1)&\"!\"\nDOWN\n",
+        "TEXT:@MID(A1,0,2)\nDOWN\nTEXT:@STRING(B1,2)\nDOWN\n",
+        "TEXT:@VALUE(A5)\nDOWN\nTEXT:@IF(B1>1,A3,\"low\")\nENTER\n",
+    );
+    let column = |line: &str| line.chars().skip(5).take(12).collect::<String>();
+    let before = workspace.run(setup, None);
+    assert_eq!(column(&before[5]), "Item: plum  ");
+    assert_eq!(column(&before[10]), "PLUM!       ");
+    let after = workspace.run(
+        &format!("{setup}HOME\nTEXT:café\nRIGHT\nTEXT:.5\nENTER\nHOME\nDOWN\nTEXT:/fs\nTEXT:strings\nENTER"),
+        None,
+    );
+    assert!(after[0].starts_with("A2: +\"Item: \"&A1"));
+    assert_eq!(column(&after[5]), "Item: café  ");
+    assert_eq!(column(&after[6]), "CAFÉ!       ");
+    assert_eq!(column(&after[7]), "ca          ");
+    assert_eq!(column(&after[8]), "0.50        ");
+    assert_eq!(column(&after[9]), "         0.5");
+    assert_eq!(column(&after[10]), "low         ");
+    assert_eq!(after[24].trim_end(), "strings.wk1  Saved");
+
+    let bytes = fs::read(workspace.0.join("strings.wk1")).unwrap();
+    let worksheet = Worksheet::parse(&bytes).unwrap();
+    assert_eq!(worksheet.formula_text(2), Some(b"Item: caf\x82".as_slice()));
+    assert_eq!(
+        worksheet.cells()[2].value,
+        Value::Formula {
+            cached_bits: 0x7ff0_0000_0000_0000,
+            tokens: b"\x06Item: \0\x17\x01\0\x80\xff\xbf\x16\x03",
+        }
+    );
+    let mut string_records = Vec::new();
+    let mut previous = None;
+    let mut rest = bytes.as_slice();
+    while let [lo, hi, len_lo, len_hi, tail @ ..] = rest {
+        let opcode = u16::from_le_bytes([*lo, *hi]);
+        let (payload, next) = tail.split_at(usize::from(u16::from_le_bytes([*len_lo, *len_hi])));
+        if opcode == 0x21 {
+            let (prev_opcode, prev_payload): (u16, &[u8]) = previous.unwrap();
+            assert_eq!(prev_opcode, 0x10);
+            assert_eq!(payload[..5], prev_payload[..5]);
+            string_records.push(&payload[5..]);
+        }
+        previous = Some((opcode, payload));
+        rest = next;
+    }
+    assert_eq!(
+        string_records,
+        [
+            b"Item: caf\x82\0".as_slice(),
+            b"CAF\x90!\0",
+            b"ca\0",
+            b"0.50\0",
+            b"low\0"
+        ]
+    );
+    let output = Command::new(EXE)
+        .current_dir(&workspace.0)
+        .args(["wk1", "cells", "strings.wk1"])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    assert!(
+        String::from_utf8(output.stdout)
+            .unwrap()
+            .contains("2\t1\t71\tformula\t\tItem: caf\\x82\n")
+    );
+    let reopened = workspace.run("DOWN\nF2", Some("strings.wk1"));
+    assert_eq!(reopened[1].trim_end(), "+\"Item: \"&A1");
+    assert_eq!(column(&reopened[5]), "Item: café  ");
+    let changed = workspace.run("TEXT:lime\nRIGHT\nTEXT:2\nENTER", Some("strings.wk1"));
+    assert_eq!(column(&changed[5]), "Item: lime  ");
+    assert_eq!(column(&changed[10]), "LIME!       ");
+}
+
+#[test]
+fn print_file_exports_a_formatted_range_and_returns_to_ready() {
+    let workspace = Workspace::new();
+    let sheet = concat!(
+        "TEXT:/wcs\nTEXT:8\nENTER\nTEXT:^Tea\nRIGHT\nTEXT:12.5\nENTER\n",
+        "TEXT:/rff\nTEXT:2\nENTER\nRIGHT\nTEXT:+\"Ready\"\nENTER\n",
+        "HOME\nDOWN\nTEXT:\"Pie\nRIGHT\nTEXT:7\nENTER\n",
+    );
+    let settings = concat!(
+        "R\nTEXT:A1..C2\nENTER\n",
+        "TEXT:oh\nTEXT:Left|Report|Page #\nENTER\n",
+        "F\nTEXT:Footer||Done\nENTER\n",
+        "TEXT:ml\nTEXT:1\nENTER\nR\nTEXT:32\nENTER\n",
+        "T\nTEXT:1\nENTER\nB\nTEXT:1\nENTER\nP\nTEXT:10\nENTER\n",
+        "TEXT:qqg\n",
+    );
+    let line = workspace.run(
+        &format!("{sheet}TEXT:/pf\nTEXT:report\nENTER\n{settings}"),
+        None,
+    );
+    assert_eq!(line[1].trim_end(), "Range  Options  Clear  Go  Quit");
+    assert_eq!(line[24].trim_end(), "Untitled  Printed report.prn");
+    let expected = concat!(
+        "\r\n Left        Report       Page 1\r\n\r\n\r\n",
+        "   Tea       12.50Ready\r\n      Pie        7\r\n",
+        "\r\n\r\n Footer                     Done\r\n\r\n",
+    );
+    assert_eq!(
+        fs::read(workspace.0.join("report.prn")).unwrap(),
+        expected.as_bytes()
+    );
+    let line = workspace.run(
+        &format!("{sheet}TEXT:/pf\nTEXT:report.txt\nENTER\n{settings}Q"),
+        None,
+    );
+    assert!(line[0].ends_with("READY"));
+    assert_eq!(
+        fs::read(workspace.0.join("report.txt")).unwrap(),
+        expected.as_bytes()
+    );
+}
+
+#[test]
+fn print_file_checks_scope_confirmation_and_atomic_replacement() {
+    let workspace = Workspace::new();
+    workspace.write("report.prn", b"Existing report");
+    for name in ["../report", "/report", "sub/report", "C:\\report"] {
+        let lines = workspace.run(&format!("TEXT:/pf\nTEXT:{name}\nENTER"), None);
+        assert!(lines[24].contains("Enter a report filename in the working directory"));
+    }
+    let confirm = "TEXT:/pf\nTEXT:report\nENTER\n";
+    let lines = workspace.run(confirm, None);
+    assert_eq!(lines[1].trim_end(), "Cancel  Replace");
+    workspace.run(&format!("{confirm}C"), None);
+    assert_eq!(
+        fs::read(workspace.0.join("report.prn")).unwrap(),
+        b"Existing report"
+    );
+
+    let replace = format!("{confirm}R\nR\nTEXT:A1\nENTER\nG");
+    let lines = workspace.run(&format!("TEXT:漢\nENTER\n{replace}"), None);
+    assert!(lines[24].contains("Report contains text outside CP437"));
+    assert_eq!(
+        fs::read(workspace.0.join("report.prn")).unwrap(),
+        b"Existing report"
+    );
+    workspace.run(&format!("TEXT:Café\nENTER\n{replace}"), None);
+    let report = fs::read(workspace.0.join("report.prn")).unwrap();
+    assert!(report.windows(8).any(|line| line == b"    Caf\x82"));
+    assert_eq!(fs::read_dir(&workspace.0).unwrap().count(), 2);
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink("report.prn", workspace.0.join("link.prn")).unwrap();
+        let lines = workspace.run("TEXT:/pf\nTEXT:link\nENTER", None);
+        assert!(lines[24].contains("The report filename must identify a regular file"));
+        assert_eq!(fs::read(workspace.0.join("report.prn")).unwrap(), report);
+    }
+}
+
+#[test]
+fn print_file_clear_resets_range_and_format_independently() {
+    let workspace = Workspace::new();
+    let script = concat!(
+        "TEXT:Tea\nENTER\nTEXT:/pf\nTEXT:report\nENTER\n",
+        "R\nTEXT:A1\nENTER\nTEXT:oh\nTEXT:Header\nENTER\n",
+        "TEXT:ml\nTEXT:0\nENTER\nTEXT:qq",
+    );
+    let lines = workspace.run(&format!("{script}\nTEXT:crg"), None);
+    assert!(lines[24].contains("Set Range before printing"));
+    assert!(!workspace.0.join("report.prn").exists());
+    workspace.run(&format!("{script}\nTEXT:cfg"), None);
+    let report = fs::read_to_string(workspace.0.join("report.prn")).unwrap();
+    assert_eq!(report.lines().nth(2), Some("    Header"));
+    assert_eq!(report.lines().nth(5), Some("    Tea"));
+    let script = script.replace("TEXT:report", "TEXT:cleared");
+    workspace.run(&format!("{script}\nTEXT:car\nTEXT:A1\nENTER\nG"), None);
+    let cleared = fs::read_to_string(workspace.0.join("cleared.prn")).unwrap();
+    assert_eq!(cleared.lines().nth(2), Some(""));
+    assert_eq!(cleared.lines().nth(5), Some("    Tea"));
+}

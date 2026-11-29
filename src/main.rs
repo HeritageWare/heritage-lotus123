@@ -127,7 +127,7 @@ fn inspect(sheet: &Worksheet<'_>, out: &mut impl Write) -> io::Result<()> {
 
 fn cells(sheet: &Worksheet<'_>, out: &mut impl Write) -> io::Result<()> {
     writeln!(out, "row\tcolumn\tformat\tkind\tprefix\tvalue")?;
-    for cell in sheet.cells() {
+    for (index, cell) in sheet.cells().iter().enumerate() {
         write!(
             out,
             "{}\t{}\t{:02X}\t",
@@ -139,19 +139,30 @@ fn cells(sheet: &Worksheet<'_>, out: &mut impl Write) -> io::Result<()> {
             Value::Integer(value) => writeln!(out, "integer\t\t{value}")?,
             Value::Number { bits } => writeln!(out, "number\t\t{:?}", f64::from_bits(bits))?,
             Value::Formula { cached_bits, .. } => {
-                writeln!(out, "formula\t\t{}", FormulaCache::from_bits(cached_bits))?
+                write!(out, "formula\t\t")?;
+                if let Some(bytes) = sheet.formula_text(index) {
+                    escaped_bytes(bytes, out)?;
+                    writeln!(out)?;
+                } else {
+                    writeln!(out, "{}", FormulaCache::from_bits(cached_bits))?;
+                }
             }
             Value::Label { prefix, bytes } => {
                 write!(out, "label\t{prefix:02X}\t")?;
-                for &byte in bytes {
-                    match byte {
-                        b'\\' => write!(out, "\\\\")?,
-                        b' '..=b'~' => out.write_all(&[byte])?,
-                        _ => write!(out, "\\x{byte:02x}")?,
-                    }
-                }
+                escaped_bytes(bytes, out)?;
                 writeln!(out)?;
             }
+        }
+    }
+    Ok(())
+}
+
+fn escaped_bytes(bytes: &[u8], out: &mut impl Write) -> io::Result<()> {
+    for &byte in bytes {
+        match byte {
+            b'\\' => write!(out, "\\\\")?,
+            b' '..=b'~' => out.write_all(&[byte])?,
+            _ => write!(out, "\\x{byte:02x}")?,
         }
     }
     Ok(())

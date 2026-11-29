@@ -9,7 +9,7 @@ use heritage_dos_console::{
     Attr, COLS, CodePage, Color, ConsoleBackend, KeyCode, KeyEvent, ROWS, ScreenBuffer,
 };
 
-use crate::formula::CalcValue;
+use crate::print::{Margin, PrintFile, PrintSettings};
 use crate::sheet::{
     Address, COLUMNS, CellContent, CellRange, Format, MAX_DECIMALS, MAX_WIDTH, ROWS as SHEET_ROWS,
     Sheet,
@@ -44,6 +44,8 @@ pub struct Session {
     notice: String,
     error: Option<String>,
     sort: SortSettings,
+    print: PrintSettings,
+    print_file: Option<PrintFile>,
     done: bool,
 }
 
@@ -63,6 +65,8 @@ impl Session {
             notice: String::new(),
             error: None,
             sort: SortSettings::default(),
+            print: PrintSettings::default(),
+            print_file: None,
             done: false,
         }
     }
@@ -262,6 +266,9 @@ impl Session {
                 if std::ptr::eq(menu.items, REPLACE) {
                     self.pending_save = None;
                 }
+                if std::ptr::eq(menu.items, PRINT_REPLACE) || std::ptr::eq(menu.items, PRINT_FILE) {
+                    self.print_file = None;
+                }
                 self.menus.pop();
                 if self.menus.is_empty() {
                     self.mode = Mode::Ready;
@@ -299,6 +306,7 @@ impl Session {
                 self.sheet.erase_all();
                 self.file = None;
                 self.sort = SortSettings::default();
+                self.print = PrintSettings::default();
                 self.navigate(KeyCode::Home);
                 self.finish_change();
             }
@@ -333,6 +341,44 @@ impl Session {
                 Ok(()) => self.finish_change(),
                 Err(error) => self.error = Some(error),
             },
+            Action::PrintPrinter => {
+                self.menus.push(MenuCursor::new(PRINT_PRINTER));
+                self.notice = "Hardware printer output is out of scope".to_owned();
+            }
+            Action::PrintUnavailable => {
+                self.notice = format!(
+                    "{} is unavailable in v0.1. Hardware printer is out of scope",
+                    item.name
+                );
+                self.close_menu();
+            }
+            Action::PrintConfirm(replace) => {
+                self.menus.pop();
+                if replace {
+                    self.menus.push(MenuCursor::new(PRINT_FILE));
+                } else {
+                    self.print_file = None;
+                }
+            }
+            Action::PrintClear(setting) => {
+                match setting {
+                    PrintClear::All => self.print = PrintSettings::default(),
+                    PrintClear::Range => self.print.range = None,
+                    PrintClear::Format => self.print.format.reset_margins(),
+                }
+                self.menus.pop();
+            }
+            Action::PrintGo => {
+                let file = self.print_file.as_mut().unwrap();
+                let name = filename(&file.path).into_owned();
+                match file.write(&self.sheet, &self.print) {
+                    Ok(()) => self.notice = format!("Printed {name}"),
+                    Err(error) => self.error = Some(format!("Cannot print {name}. {error}")),
+                }
+            }
+            Action::Back => {
+                self.menus.pop();
+            }
             Action::Cancel => self.close_menu(),
             Action::Quit => {
                 self.close_menu();
@@ -363,6 +409,14 @@ impl Session {
                 .range
                 .or_else(|| self.range_anchor.map(|_| self.active_range()))
                 .map_or_else(String::new, |range| range.to_string()),
+            Prompt::PrintRange => self
+                .print
+                .range
+                .or_else(|| self.range_anchor.map(|_| self.active_range()))
+                .map_or_else(String::new, |range| range.to_string()),
+            Prompt::PrintHeader => self.print.format.header.clone(),
+            Prompt::PrintFooter => self.print.format.footer.clone(),
+            Prompt::PrintMargin(margin) => margin.get(&self.print.format).to_string(),
             _ => String::new(),
         };
         let mut entry = Entry::new(prompt, &text);
@@ -379,6 +433,7 @@ impl Session {
     fn close_menu(&mut self) {
         self.menus.clear();
         self.pending_save = None;
+        self.print_file = None;
         self.mode = Mode::Ready;
     }
 
@@ -540,6 +595,33 @@ impl Session {
                     Err(error) => return Err(format!("Cannot save {}. {error}", filename(&path))),
                 }
             }
+            Prompt::PrintFilename => {
+                let file = PrintFile::open(&text)?;
+                let menu = if file.replace {
+                    PRINT_REPLACE
+                } else {
+                    PRINT_FILE
+                };
+                self.print_file = Some(file);
+                self.menus.push(MenuCursor::new(menu));
+                return Ok(Mode::Menu);
+            }
+            Prompt::PrintRange => {
+                self.print.range = Some(parse_range(&text)?);
+                return Ok(Mode::Menu);
+            }
+            Prompt::PrintHeader => {
+                self.print.format.header = text;
+                return Ok(Mode::Menu);
+            }
+            Prompt::PrintFooter => {
+                self.print.format.footer = text;
+                return Ok(Mode::Menu);
+            }
+            Prompt::PrintMargin(margin) => {
+                margin.set(&mut self.print.format, &text)?;
+                return Ok(Mode::Menu);
+            }
             Prompt::SortRange => {
                 self.sort.range = Some(parse_range(&text)?);
                 return Ok(Mode::Menu);
@@ -628,6 +710,7 @@ impl Session {
                             self.modified = false;
                             self.range_anchor = None;
                             self.sort = SortSettings::default();
+                            self.print = PrintSettings::default();
                             self.navigate(Home);
                             self.close_menu();
                             return;
@@ -792,24 +875,8 @@ impl Session {
                     TEXT
                 };
                 if let Some(cell) = self.sheet.cell(address)
-                    && let Some(content) = &cell.content
+                    && let Some((text, padding)) = cell.display_field(width)
                 {
-                    let (text, padding) = match content {
-                        CellContent::Label { prefix, text } => {
-                            let text = text.chars().take(width).collect::<String>();
-                            let spare = width - text.chars().count();
-                            let padding = match prefix {
-                                '"' => spare,
-                                '^' => spare / 2,
-                                _ => 0,
-                            };
-                            (text, padding)
-                        }
-                        CellContent::Number(n) => {
-                            numeric(cell.format, CalcValue::Number(*n), width)
-                        }
-                        CellContent::Formula { cached, .. } => numeric(cell.format, *cached, width),
-                    };
                     screen.write_str(row, start + padding, &text, attr);
                 }
             }
@@ -832,16 +899,6 @@ impl Session {
             let name = name.chars().take(23).collect::<String>();
             screen.write_str(STATUS, 0, &format!("{name}{circular}  {message}"), HEADER);
         }
-    }
-}
-
-fn numeric(format: Format, value: CalcValue, width: usize) -> (String, usize) {
-    let text = format.display(value);
-    if text.len() <= width {
-        let padding = width - text.len();
-        (text, padding)
-    } else {
-        ("*".repeat(width), 0)
     }
 }
 
@@ -894,6 +951,11 @@ enum Prompt {
     TransferTo { moving: bool, source: CellRange },
     Selection,
     Save,
+    PrintFilename,
+    PrintRange,
+    PrintHeader,
+    PrintFooter,
+    PrintMargin(Margin),
     SortRange,
     SortKey,
 }
@@ -931,6 +993,21 @@ impl Prompt {
             Self::TransferTo { .. } => "Enter the top-left destination cell.",
             Self::Selection => "Enter a cell or range to select, such as A1..C4.",
             Self::Save => "Enter a WK1 filename to save.",
+            Self::PrintFilename => "Enter a report filename. The default extension is .prn.",
+            Self::PrintRange => "Enter a cell or range to print, such as A1..D10.",
+            Self::PrintHeader => {
+                "Enter header text. # inserts a page number, @ a date, and | aligns."
+            }
+            Self::PrintFooter => {
+                "Enter footer text. # inserts a page number, @ a date, and | aligns."
+            }
+            Self::PrintMargin(Margin::Left) => "Enter the left margin in columns.",
+            Self::PrintMargin(Margin::Right) => {
+                "Enter the right margin in columns from the left edge."
+            }
+            Self::PrintMargin(Margin::Top) => "Enter the top margin in lines.",
+            Self::PrintMargin(Margin::Bottom) => "Enter the bottom margin in lines.",
+            Self::PrintMargin(Margin::PageLength) => "Enter the page length in lines.",
             Self::SortRange => "Enter the data range, such as A2..C5.",
             Self::SortKey => "Enter a column, optionally followed by A or D, such as B D.",
         }
@@ -1005,7 +1082,7 @@ impl Entry {
             return false;
         };
         match prefix[end] {
-            '+' | '-' | '*' | '/' | '^' | '(' | ',' | '=' | '<' | '>' => true,
+            '+' | '-' | '*' | '/' | '^' | '&' | '(' | ',' | '=' | '<' | '>' => true,
             '.' => prefix[..=end].ends_with(&['.', '.']),
             _ => false,
         }
@@ -1131,9 +1208,22 @@ enum Action {
     SortReset,
     SortDirection(bool),
     SortGo,
+    PrintPrinter,
+    PrintUnavailable,
+    PrintConfirm(bool),
+    PrintClear(PrintClear),
+    PrintGo,
+    Back,
     Cancel,
     Quit,
     Unavailable,
+}
+
+#[derive(Clone, Copy)]
+enum PrintClear {
+    All,
+    Range,
+    Format,
 }
 
 #[derive(Clone, Copy)]
@@ -1336,24 +1426,127 @@ static REPLACE: &[MenuItem] = &[
 const PRINT: &[MenuItem] = &[
     MenuItem::new(
         "Printer",
-        "Range  Line  Page  Options  Go  Quit",
-        Action::Submenu(PRINT_TARGET),
+        "Hardware printer output is out of scope.",
+        Action::PrintPrinter,
     ),
     MenuItem::new(
         "File",
-        "Range  Line  Page  Options  Go  Quit",
-        Action::Submenu(PRINT_TARGET),
+        "Write a formatted report to a file.",
+        Action::Prompt(Prompt::PrintFilename),
     ),
     MenuItem::new("Quit", "Return to the worksheet.", Action::Cancel),
 ];
 
-const PRINT_TARGET: &[MenuItem] = &[
-    MenuItem::unavailable("Range"),
-    MenuItem::unavailable("Line"),
-    MenuItem::unavailable("Page"),
-    MenuItem::unavailable("Options"),
-    MenuItem::unavailable("Go"),
+const PRINT_PRINTER: &[MenuItem] = &[
+    print_unavailable("Range"),
+    print_unavailable("Line"),
+    print_unavailable("Page"),
+    print_unavailable("Options"),
+    print_unavailable("Go"),
     MenuItem::new("Quit", "Return to the worksheet.", Action::Cancel),
+];
+
+const fn print_unavailable(name: &'static str) -> MenuItem {
+    MenuItem::new(
+        name,
+        "Hardware printer output is out of scope.",
+        Action::PrintUnavailable,
+    )
+}
+
+static PRINT_REPLACE: &[MenuItem] = &[
+    MenuItem::new(
+        "Cancel",
+        "Keep the existing report.",
+        Action::PrintConfirm(false),
+    ),
+    MenuItem::new(
+        "Replace",
+        "Replace the existing report when you choose Go.",
+        Action::PrintConfirm(true),
+    ),
+];
+
+static PRINT_FILE: &[MenuItem] = &[
+    MenuItem::new(
+        "Range",
+        "Set the worksheet range to print.",
+        Action::Prompt(Prompt::PrintRange),
+    ),
+    MenuItem::new(
+        "Options",
+        "Header  Footer  Margins  Quit",
+        Action::Submenu(PRINT_OPTIONS),
+    ),
+    MenuItem::new("Clear", "All  Range  Format", Action::Submenu(PRINT_CLEAR)),
+    MenuItem::new("Go", "Write the report to the print file.", Action::PrintGo),
+    MenuItem::new("Quit", "Return to the worksheet.", Action::Cancel),
+];
+
+const PRINT_OPTIONS: &[MenuItem] = &[
+    MenuItem::new(
+        "Header",
+        "Set the header for each page.",
+        Action::Prompt(Prompt::PrintHeader),
+    ),
+    MenuItem::new(
+        "Footer",
+        "Set the footer for each page.",
+        Action::Prompt(Prompt::PrintFooter),
+    ),
+    MenuItem::new(
+        "Margins",
+        "Left  Right  Top  Bottom  Pg-Length  Quit",
+        Action::Submenu(PRINT_MARGINS),
+    ),
+    MenuItem::new("Quit", "Return to Print File.", Action::Back),
+];
+
+const PRINT_MARGINS: &[MenuItem] = &[
+    MenuItem::new(
+        "Left",
+        "Set the left margin.",
+        Action::Prompt(Prompt::PrintMargin(Margin::Left)),
+    ),
+    MenuItem::new(
+        "Right",
+        "Set the right margin.",
+        Action::Prompt(Prompt::PrintMargin(Margin::Right)),
+    ),
+    MenuItem::new(
+        "Top",
+        "Set the top margin.",
+        Action::Prompt(Prompt::PrintMargin(Margin::Top)),
+    ),
+    MenuItem::new(
+        "Bottom",
+        "Set the bottom margin.",
+        Action::Prompt(Prompt::PrintMargin(Margin::Bottom)),
+    ),
+    MenuItem::new(
+        "Pg-Length",
+        "Set the page length.",
+        Action::Prompt(Prompt::PrintMargin(Margin::PageLength)),
+    ),
+    MenuItem::new("Quit", "Return to Options.", Action::Back),
+];
+
+const PRINT_CLEAR: &[MenuItem] = &[
+    MenuItem::new(
+        "All",
+        "Clear the range and restore all print defaults.",
+        Action::PrintClear(PrintClear::All),
+    ),
+    MenuItem::new(
+        "Range",
+        "Clear the print range.",
+        Action::PrintClear(PrintClear::Range),
+    ),
+    MenuItem::new(
+        "Format",
+        "Restore default margins and page length.",
+        Action::PrintClear(PrintClear::Format),
+    ),
 ];
 
 const GRAPH: &[MenuItem] = &[

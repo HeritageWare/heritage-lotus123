@@ -3,10 +3,9 @@
 use std::collections::BTreeMap;
 use std::error::Error as StdError;
 use std::fmt;
-use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read, Write};
+use std::fs::File;
+use std::io::{Read, Write};
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use heritage_dos_console::{CodePage, encode_char};
 
@@ -22,6 +21,9 @@ const INTEGER: u16 = 0x000D;
 const NUMBER: u16 = 0x000E;
 const LABEL: u16 = 0x000F;
 const FORMULA: u16 = 0x0010;
+const STRING: u16 = 0x0021;
+const STRING_WK1: u16 = 0x0033;
+const NONNUMERIC_CACHE: u64 = 0x7FF0_0000_0000_0000;
 const MAX_RECORDS: usize = 100_000;
 
 /// The WK1 version word in this profile's opening record.
@@ -112,16 +114,16 @@ impl FormulaCache {
     /// Classify the exact WK1 cache sentinels for `ERR` and `NA`.
     pub fn from_bits(bits: u64) -> Self {
         match bits {
-            0x7FF0_0000_0000_0000 => Self::Error,
+            NONNUMERIC_CACHE => Self::Error,
             0xFFF0_0000_0000_0000 => Self::NotAvailable,
             _ => Self::Binary64(bits),
         }
     }
 
-    fn to_bits(value: CalcValue) -> u64 {
+    fn to_bits(value: &CalcValue) -> u64 {
         match value {
             CalcValue::Number(n) => n.to_bits(),
-            CalcValue::Err => 0x7FF0_0000_0000_0000,
+            CalcValue::Err | CalcValue::Text(_) => NONNUMERIC_CACHE,
             CalcValue::Na => 0xFFF0_0000_0000_0000,
         }
     }
@@ -142,6 +144,7 @@ pub struct Worksheet<'a> {
     records: usize,
     skipped: usize,
     cells: Vec<Cell<'a>>,
+    formula_strings: BTreeMap<usize, &'a [u8]>,
     pub(crate) widths: BTreeMap<u16, u8>,
     pub(crate) blank_formats: BTreeMap<Address, u8>,
 }
@@ -164,15 +167,18 @@ impl<'a> Worksheet<'a> {
             records: 1,
             skipped: 0,
             cells: Vec::new(),
+            formula_strings: BTreeMap::new(),
             widths: BTreeMap::new(),
             blank_formats: BTreeMap::new(),
         };
+        let mut previous_formula = None;
         while !rest.is_empty() {
             if sheet.records == MAX_RECORDS {
                 return Err(Error::Limit("100,000 records"));
             }
             let offset = input.len() - rest.len();
             let (tag, payload, next) = record(rest, offset)?;
+            let preceding_formula = previous_formula.take();
             sheet.records += 1;
             match tag {
                 BOF => return Err(invalid(offset, "unexpected second BOF")),
@@ -183,12 +189,26 @@ impl<'a> Worksheet<'a> {
                     sheet
                         .blank_formats
                         .remove(&Address::new(cell.column, cell.row).unwrap());
+                    if tag == FORMULA {
+                        previous_formula = Some(sheet.cells.len());
+                    }
                     sheet.cells.push(cell);
                 }
                 _ => {
                     // Keep the inspection counts restricted to its original cell profile.
                     sheet.skipped += 1;
                     match (tag, payload) {
+                        (STRING | STRING_WK1, [_, cl, ch, rl, rh, bytes @ .., 0]) => {
+                            if let Some(index) = preceding_formula {
+                                let formula = &sheet.cells[index];
+                                if formula.column == u16::from_le_bytes([*cl, *ch])
+                                    && formula.row == u16::from_le_bytes([*rl, *rh])
+                                    && !bytes.contains(&0)
+                                {
+                                    sheet.formula_strings.insert(index, bytes);
+                                }
+                            }
+                        }
                         (COLW1, [lo, hi, width]) => {
                             let col = u16::from_le_bytes([*lo, *hi]);
                             if col < crate::sheet::COLUMNS {
@@ -225,6 +245,11 @@ impl<'a> Worksheet<'a> {
     /// Supported cell records in file order.
     pub fn cells(&self) -> &[Cell<'a>] {
         &self.cells
+    }
+
+    /// Original CP437 bytes from a string cache paired with a formula in `cells()`.
+    pub fn formula_text(&self, cell_index: usize) -> Option<&'a [u8]> {
+        self.formula_strings.get(&cell_index).copied()
     }
 }
 
@@ -322,36 +347,9 @@ pub(crate) fn write_file(
     replace: bool,
 ) -> Result<(), Box<dyn StdError>> {
     let bytes = encode(sheet)?;
-    let directory = path
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
-    static NEXT: AtomicU64 = AtomicU64::new(0);
-    let (mut file, temporary) = loop {
-        let path = directory.join(format!(
-            ".wk1-{}-{}.tmp",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        ));
-        match OpenOptions::new().write(true).create_new(true).open(&path) {
-            Ok(file) => break (file, path),
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
-            Err(error) => return Err(error.into()),
-        }
-    };
-    let result = (|| {
-        file.write_all(&bytes)?;
-        file.sync_all()?;
-        drop(file);
-        if replace {
-            fs::rename(&temporary, path)
-        } else {
-            // Publish only if the name is still free after the confirmation check.
-            fs::hard_link(&temporary, path)
-        }
-    })();
-    let _ = fs::remove_file(temporary);
-    Ok(result?)
+    Ok(crate::write_atomic(path, replace, |file| {
+        file.write_all(&bytes)
+    })?)
 }
 
 fn encode(sheet: &Sheet) -> Result<Vec<u8>, Box<dyn StdError>> {
@@ -419,7 +417,7 @@ fn encode(sheet: &Sheet) -> Result<Vec<u8>, Box<dyn StdError>> {
                 };
                 let length =
                     u16::try_from(tokens.len()).map_err(|_| Error::Limit("formula tokens"))?;
-                payload.extend(FormulaCache::to_bits(*cached).to_le_bytes());
+                payload.extend(FormulaCache::to_bits(cached).to_le_bytes());
                 payload.extend(length.to_le_bytes());
                 payload.extend(tokens);
                 FORMULA
@@ -427,6 +425,19 @@ fn encode(sheet: &Sheet) -> Result<Vec<u8>, Box<dyn StdError>> {
             None => BLANK,
         };
         output.record(opcode, &payload)?;
+        if let Some(CellContent::Formula {
+            cached: CalcValue::Text(text),
+            ..
+        }) = &cell.content
+        {
+            payload.truncate(5);
+            payload.extend(
+                encode_text(text)
+                    .map_err(|_| format!("{address} contains a formula result outside CP437"))?,
+            );
+            payload.push(0);
+            output.record(STRING, &payload)?;
+        }
     }
     output.record(EOF, &[])?;
     Ok(output.bytes)

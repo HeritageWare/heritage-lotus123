@@ -39,12 +39,30 @@ The worksheet starts at A1. Enter `8` in A1 and press Down to confirm and select
 - `/Copy` and `/Move` take the top-left destination cell. Select the source beforehand or enter a source range such as `A1..C4` at the first prompt, then enter the destination. Copy shifts relative references and preserves absolute coordinates such as `$A$1`. Move retains formula text.
 - `/File Retrieve` and `/File List` show `.wk1` files in the current directory. In Retrieve, choose a file with the arrows and Enter to replace the current worksheet. Press Esc to go back.
 - `/File Save` pre-fills the current filename. Press Enter to accept it or type another name. Save adds `.wk1` when you omit the extension. If the destination exists, choose Cancel to keep it or Replace to save over it.
+- `/Print File` accepts a filename in the working directory and adds `.prn` when you omit the extension. Choose Cancel or Replace if that file exists. Set Range, configure Options, and select Go to write the report. Select Quit to return to READY. `/Print Printer` reports that hardware output is outside the supported scope.
 - `/Data Sort` asks for a Data-Range and a Primary-Key. Enter a column such as `B` and pick Ascending or Descending, or enter `B D` directly. Choose Go to reorder the rows in the rectangle, Reset to clear the settings, or Quit to return to the worksheet. Tied keys keep their order and blank keys sort last. Formulas in the sorted rows shift relative references with the row, and dependent cells recalculate.
 - `/Quit` offers No to resume work and Yes to exit. It warns when Yes would discard unsaved changes.
 
 The sparse worksheet spans A1 through IV8192. Formulas support signed arithmetic, comparisons, mixed and absolute references, `@SUM`, `@AVG`, `@MIN`, `@MAX`, `@COUNT`, `@ABS`, `@INT`, `@ROUND`, `@IF`, `@ERR`, and `@NA`. Ranges use the `A1..A5` syntax. Division by zero returns `ERR`. The status line shows `CIRC` when calculation encounters a circular reference.
 
 To enter `@SUM(A1..A3)` in B1, type `@SUM(`, press Left to point at A1, press period, then press Down twice. Type `)` to return to VALUE and press Enter to save the formula in B1.
+
+## String formulas
+
+Enter `Café` in A1 and `+"Item: "&A1` in B1. The grid left-aligns the result and the control panel shows the formula. Use `/Worksheet Column Set-Width` to widen the column if the result is clipped. Edit A1 to update B1. Start a string literal formula with `+` or `(` to distinguish it from a right-aligned label. Inside a formula, double a quotation mark to include it in a string literal.
+
+- `@LEFT`, `@RIGHT`, and `@MID` take parts of a string. `@MID(A1,0,2)` returns the first two characters.
+- `@UPPER`, `@LOWER`, `@PROPER`, `@TRIM`, and `@REPEAT` transform text. `@LENGTH` counts characters.
+- `@FIND(sub,s,start)` uses a zero-based offset and matches case. It returns `ERR` when it finds no match. `@EXACT` compares two strings with case sensitivity and returns 1 or 0.
+- `@STRING(B2,2)` formats a number with two decimal places for use with `&`. `@VALUE` parses numeric text. `@IF` returns the selected branch as text or a number.
+
+## Print a report
+
+After selecting `/Print File` and entering a filename, select Range and enter a cell or rectangle such as `A1..D10`. Use Options → Header or Footer to edit the line that appears on each page. For example, `Inventory|@|Page #` prints a left-aligned title, the centered local date, and a right-aligned page number starting at 1.
+
+Options → Margins contains Left, Right, Top, Bottom, and Pg-Length. Left and Right are character positions from the left edge, with defaults of 4 and 76. Top and Bottom default to two lines each. The page defaults to 66 lines. Clear → Range clears the rectangle, Clear → Format restores margins and page length, and Clear → All resets both along with the header and footer.
+
+Go publishes the complete CP437 report with DOS line endings and reports the filename on the status line. The report uses worksheet widths, numeric formats, and label alignments, and paginates tall or wide ranges. Each column must fit between the left and right margins. Another Go in the same menu writes a new report to the selected filename.
 
 ## Headless replay
 
@@ -65,11 +83,13 @@ cargo run --locked -- wk1 cells fixtures/demo.wk1
 cargo run --locked -- wk1 formulas fixtures/demo.wk1
 ```
 
-`inspect` reports the version and record counts. `cells` prints tab-separated rows with one-based coordinates, original format and label prefix bytes in hexadecimal, and stored values, including the `ERR` and `NA` formula caches. It doubles backslashes and escapes nonprintable or high label bytes as `\xNN`. `formulas` prints the original cache bits and token bytes. [WK1 profile](specs/wk1.md)
+`inspect` reports the version and record counts. `cells` prints tab-separated rows with one-based coordinates, original format and label prefix bytes in hexadecimal, and stored values, including text, `ERR`, and `NA` formula caches. It doubles backslashes and escapes nonprintable or high text bytes as `\xNN`. `formulas` prints the original cache bits and token bytes. [WK1 profile](specs/wk1.md)
 
-## Stage 1E (B-P2) limits
+## Stage 2E (B-P3) limits
 
-Interactive import and save cover WK1 `0x0406`, CP437 text, the cell types and formats above, and column widths within the terminal grid. Supported RPN formulas open as editable Lotus text and recalculate when inputs change. Formulas with unsupported bytecode retain their stored cache and original tokens. Other WK1 metadata, later workbook formats, text-valued formula results, macros, WYSIWYG, and execution of `/Print`, `/Graph`, and `/System` are outside Stage 1E. Data commands are limited to Sort. Terminal workflows have implementation-only replay evidence. The slash menu and its keyboard navigation are documented for the conventional DOS Release 2.3 interface. [Testing](TESTING.md) · [EPA PC TAP report, December 1991](https://archive.org/details/bitsavers_usepapctap14Lotus123forDOS2.3finalissue199112_1031153)
+Interactive import and save cover WK1 `0x0406`, CP437 text, the cell types and formats above, and column widths within the terminal grid. Supported RPN formulas open as editable Lotus text and recalculate when inputs change. Formulas with unsupported bytecode retain their stored cache and original tokens. This writer uses the Stage 2E string record and concatenation opcodes. Their interoperability with Lotus DOS remains unverified. [WK1 opcode evidence](specs/wk1.md)
+
+Print File supports one rectangular range per report, filenames directly in the working directory, and the `#`, `@`, and `|` fields. Printer control, report append, named or multiple print ranges, headers linked to cells, custom starting page numbers, and unformatted output remain outside this stage. Other WK1 metadata, later workbook formats, macros, WYSIWYG, and execution of `/Graph` and `/System` remain outside scope. Data commands are limited to Sort. Terminal workflows have implementation-only replay evidence. [Testing](TESTING.md) · [EPA PC TAP report, December 1991](https://archive.org/details/bitsavers_usepapctap14Lotus123forDOS2.3finalissue199112_1031153)
 
 This project is independent of the original vendors. Product names identify historical compatibility targets. [Foundation roadmap](https://github.com/heritageware/foundation/blob/main/ROADMAP.md) · [Compatibility policy](https://github.com/heritageware/foundation/blob/main/COMPATIBILITY.md)
 

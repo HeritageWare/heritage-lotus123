@@ -4,7 +4,7 @@ use heritage_dos_console::{CodePage, decode_byte};
 
 use super::{
     Aggregate, Argument, Binary, CalcValue, Expr, Formula, MAX_SOURCE_BYTES, MAX_TOKENS,
-    ParseError, Reference, Unary,
+    ParseError, Reference, SIGN_PRECEDENCE, TEXT_FUNCTIONS, Unary,
 };
 use crate::sheet::{Address, COLUMNS, ROWS};
 use crate::wk1::{encode_text, small_integer};
@@ -17,6 +17,7 @@ const GROUP: u8 = 0x04;
 const INTEGER: u8 = 0x05;
 const STRING: u8 = 0x06;
 const NEGATIVE: u8 = 0x08;
+const CONCAT: u8 = 0x16;
 const POSITIVE: u8 = 0x17;
 const NA: u8 = 0x1f;
 const ERR: u8 = 0x20;
@@ -92,7 +93,7 @@ impl Infix {
         Ok(Self {
             text,
             precedence: if number.is_sign_negative() {
-                4
+                SIGN_PRECEDENCE
             } else {
                 u8::MAX
             },
@@ -131,12 +132,16 @@ impl Decoder<'_> {
                 NEGATIVE | POSITIVE => {
                     let sign = if opcode == NEGATIVE { '-' } else { '+' };
                     Infix {
-                        text: format!("{sign}{}", self.pop()?.operand(4)),
-                        precedence: 4,
+                        text: format!("{sign}{}", self.pop()?.operand(SIGN_PRECEDENCE)),
+                        precedence: SIGN_PRECEDENCE,
                     }
                 }
-                FIRST_OPERATOR..=0x13 => {
-                    let (op, symbol) = OPERATORS[usize::from(opcode - FIRST_OPERATOR)];
+                FIRST_OPERATOR..=0x13 | CONCAT => {
+                    let (op, symbol) = if opcode == CONCAT {
+                        (Binary::Concat, "&")
+                    } else {
+                        OPERATORS[usize::from(opcode - FIRST_OPERATOR)]
+                    };
                     let precedence = op.precedence();
                     let right = self
                         .pop()?
@@ -159,7 +164,13 @@ impl Decoder<'_> {
                     let [count] = self.read()?;
                     self.function(AGGREGATES[usize::from(opcode - FIRST_AGGREGATE)].1, count)?
                 }
-                _ => return Err(ParseError),
+                _ => {
+                    let function = TEXT_FUNCTIONS
+                        .iter()
+                        .find(|function| function.opcode == opcode)
+                        .ok_or(ParseError)?;
+                    self.function(function.name, function.arity)?
+                }
             };
             if value.text.len() > MAX_SOURCE_BYTES {
                 return Err(ParseError);
@@ -260,7 +271,7 @@ fn emit(expr: &Expr, origin: Address, out: &mut Vec<u8>) -> Result<(), ParseErro
                 out.extend(n.to_le_bytes());
             }
         }
-        Expr::Text(text) => {
+        Expr::Value(CalcValue::Text(text)) => {
             out.push(STRING);
             out.extend(encode_text(text)?);
             out.push(0);
@@ -287,14 +298,16 @@ fn emit(expr: &Expr, origin: Address, out: &mut Vec<u8>) -> Result<(), ParseErro
         Expr::Binary(op, left, right) => {
             emit(left, origin, out)?;
             emit(right, origin, out)?;
-            let opcode = if *op == Binary::Round {
-                ROUND
-            } else {
-                FIRST_OPERATOR
-                    + OPERATORS
-                        .iter()
-                        .position(|(candidate, _)| candidate == op)
-                        .unwrap() as u8
+            let opcode = match op {
+                Binary::Concat => CONCAT,
+                Binary::Round => ROUND,
+                _ => {
+                    FIRST_OPERATOR
+                        + OPERATORS
+                            .iter()
+                            .position(|(candidate, _)| candidate == op)
+                            .unwrap() as u8
+                }
             };
             out.push(opcode);
         }
@@ -303,6 +316,12 @@ fn emit(expr: &Expr, origin: Address, out: &mut Vec<u8>) -> Result<(), ParseErro
             emit(yes, origin, out)?;
             emit(no, origin, out)?;
             out.push(IF);
+        }
+        Expr::TextFunction(function, args) => {
+            for arg in args {
+                emit(arg, origin, out)?;
+            }
+            out.push(function.opcode);
         }
         Expr::Aggregate(function, args) => {
             for arg in args {
@@ -428,8 +447,8 @@ mod tests {
         sheet
             .enter_formula(origin(), "@IF(A1=\"D\"\"é\",1,2)")
             .unwrap();
-        let result = |sheet: &Sheet| match sheet.cell(origin()).unwrap().content {
-            Some(CellContent::Formula { cached, .. }) => cached,
+        let result = |sheet: &Sheet| match &sheet.cell(origin()).unwrap().content {
+            Some(CellContent::Formula { cached, .. }) => cached.clone(),
             _ => panic!("expected a formula"),
         };
         assert_eq!(result(&sheet), CalcValue::Number(1.0));
@@ -453,5 +472,33 @@ mod tests {
         ] {
             assert!(Formula::from_wk1(tokens, origin()).is_err(), "{tokens:?}");
         }
+    }
+
+    #[test]
+    fn wk1_rpn_round_trips_text_operators_and_functions() {
+        for (source, opcode) in [
+            ("+\"Café\"&A1", 0x16),
+            ("@LENGTH(A1)", 0x46),
+            ("@VALUE(A1)", 0x47),
+            ("@STRING(A1,2)", 0x48),
+            ("@MID(A1,0,1)", 0x49),
+            ("@FIND(\"x\",A1,0)", 0x4c),
+            ("@REPEAT(A1,2)", 0x65),
+            ("@UPPER(A1)", 0x66),
+            ("@LOWER(A1)", 0x67),
+            ("@LEFT(A1,1)", 0x68),
+            ("@RIGHT(A1,1)", 0x69),
+            ("@PROPER(A1)", 0x6b),
+            ("@TRIM(A1)", 0x6d),
+            ("@EXACT(A1,\"Café\")", 0x71),
+        ] {
+            let tokens = Formula::parse(source).unwrap().to_wk1(origin()).unwrap();
+            assert!(tokens.ends_with(&[opcode, END]), "{source}");
+            let (decoded, _) = Formula::from_wk1(&tokens, origin()).unwrap();
+            assert_eq!(decoded, source);
+        }
+        let (source, _) =
+            Formula::from_wk1(b"\x06a\0\x06b\0\x16\x06ab\0\x0e\x03", origin()).unwrap();
+        assert_eq!(source, "(\"a\"&\"b\")=\"ab\"");
     }
 }

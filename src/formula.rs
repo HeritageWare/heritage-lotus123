@@ -11,10 +11,13 @@ mod wk1_rpn;
 
 const MAX_TOKENS: usize = 256;
 const MAX_SOURCE_BYTES: usize = 4096;
+const MAX_TEXT_BYTES: usize = 4096;
+const SIGN_PRECEDENCE: u8 = 4;
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum CalcValue {
     Number(f64),
+    Text(String),
     Err,
     Na,
 }
@@ -31,6 +34,7 @@ impl CalcValue {
     fn unary(self, op: fn(f64) -> f64) -> Self {
         match self {
             Self::Number(value) => Self::finite(op(value)),
+            Self::Text(_) => Self::finite(op(0.0)),
             error => error,
         }
     }
@@ -40,6 +44,17 @@ impl CalcValue {
             (Self::Err, _) | (_, Self::Err) => Self::Err,
             (Self::Na, _) | (_, Self::Na) => Self::Na,
             (Self::Number(a), Self::Number(b)) => Self::finite(op(a, b)),
+            (Self::Number(a), Self::Text(_)) => Self::finite(op(a, 0.0)),
+            (Self::Text(_), Self::Number(b)) => Self::finite(op(0.0, b)),
+            (Self::Text(_), Self::Text(_)) => Self::finite(op(0.0, 0.0)),
+        }
+    }
+
+    fn text(value: String) -> Self {
+        if value.len() <= MAX_TEXT_BYTES {
+            Self::Text(value)
+        } else {
+            Self::Err
         }
     }
 }
@@ -139,12 +154,12 @@ impl Formula {
 #[derive(Clone)]
 enum Expr {
     Value(CalcValue),
-    Text(String),
     Reference(Option<Reference>),
     Group(Box<Expr>),
     Unary(Unary, Box<Expr>),
     Binary(Binary, Box<Expr>, Box<Expr>),
     If(Box<Expr>, Box<Expr>, Box<Expr>),
+    TextFunction(&'static TextFunction, Vec<Expr>),
     Aggregate(Aggregate, Vec<Argument>),
 }
 
@@ -165,17 +180,21 @@ enum Unary {
 
 impl Unary {
     fn apply(self, value: CalcValue) -> CalcValue {
-        value.unary(match self {
-            Self::Plus => |n| n,
-            Self::Minus => |n| -n,
-            Self::Abs => f64::abs,
-            Self::Int => f64::trunc,
-        })
+        match self {
+            Self::Plus => match value {
+                CalcValue::Number(n) => CalcValue::finite(n),
+                _ => value,
+            },
+            Self::Minus => value.unary(|n| -n),
+            Self::Abs => value.unary(f64::abs),
+            Self::Int => value.unary(f64::trunc),
+        }
     }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Binary {
+    Concat,
     Add,
     Sub,
     Mul,
@@ -193,23 +212,56 @@ enum Binary {
 impl Binary {
     fn precedence(self) -> u8 {
         match self {
+            Self::Concat => 0,
             Self::Equal
             | Self::NotEqual
             | Self::Less
             | Self::LessEqual
             | Self::Greater
             | Self::GreaterEqual => 1,
-            Self::Add | Self::Sub => 2,
-            Self::Mul | Self::Div => 3,
-            Self::Pow => 5,
+            Self::Add | Self::Sub => SIGN_PRECEDENCE - 2,
+            Self::Mul | Self::Div => SIGN_PRECEDENCE - 1,
+            Self::Pow => SIGN_PRECEDENCE + 1,
             Self::Round => unreachable!(),
         }
     }
 
     fn apply(self, a: CalcValue, b: CalcValue) -> CalcValue {
+        use CalcValue::{Err, Na, Number, Text};
+
+        if self == Self::Concat {
+            return match (a, b) {
+                (Text(mut a), Text(b)) if a.len() + b.len() <= MAX_TEXT_BYTES => {
+                    a.push_str(&b);
+                    Text(a)
+                }
+                (Err, _) | (_, Err) => Err,
+                (Na, _) | (_, Na) => Na,
+                _ => Err,
+            };
+        }
+        if let (Text(a), Text(b)) = (&a, &b) {
+            let result = match self {
+                Self::Equal => Some(a == b),
+                Self::NotEqual => Some(a != b),
+                Self::Less => Some(a < b),
+                Self::LessEqual => Some(a <= b),
+                Self::Greater => Some(a > b),
+                Self::GreaterEqual => Some(a >= b),
+                _ => None,
+            };
+            if let Some(result) = result {
+                return Number(f64::from(result));
+            }
+        }
+        self.numeric(a, b)
+    }
+
+    fn numeric(self, a: CalcValue, b: CalcValue) -> CalcValue {
         a.binary(
             b,
             match self {
+                Self::Concat => unreachable!(),
                 Self::Add => |a, b| a + b,
                 Self::Sub => |a, b| a - b,
                 Self::Mul => |a, b| a * b,
@@ -239,6 +291,202 @@ impl Binary {
             },
         )
     }
+}
+
+struct TextFunction {
+    name: &'static str,
+    opcode: u8,
+    arity: u8,
+    evaluate: fn(&[CalcValue]) -> Option<CalcValue>,
+}
+
+impl TextFunction {
+    const fn new(
+        name: &'static str,
+        opcode: u8,
+        arity: u8,
+        evaluate: fn(&[CalcValue]) -> Option<CalcValue>,
+    ) -> Self {
+        Self {
+            name,
+            opcode,
+            arity,
+            evaluate,
+        }
+    }
+
+    fn apply(&self, operands: impl Iterator<Item = Operand>) -> CalcValue {
+        let mut values = [CalcValue::Err, CalcValue::Err, CalcValue::Err];
+        for (slot, operand) in values.iter_mut().zip(operands) {
+            *slot = match operand {
+                Operand::Blank if self.name == "@VALUE" => CalcValue::Text(String::new()),
+                operand => operand.value(),
+            };
+        }
+        let values = &values[..usize::from(self.arity)];
+        if values.contains(&CalcValue::Err) {
+            return CalcValue::Err;
+        }
+        if values.contains(&CalcValue::Na) {
+            return CalcValue::Na;
+        }
+        (self.evaluate)(values).unwrap_or(CalcValue::Err)
+    }
+}
+
+use CalcValue::{Number, Text};
+
+const TEXT_FUNCTIONS: &[TextFunction] = &[
+    TextFunction::new("@LENGTH", 0x46, 1, |args| match args {
+        [Text(s)] => Some(Number(s.chars().count() as f64)),
+        _ => None,
+    }),
+    TextFunction::new("@VALUE", 0x47, 1, |args| match args {
+        [Text(s)] => Some(CalcValue::finite(parse_number(s)?)),
+        _ => None,
+    }),
+    TextFunction::new("@STRING", 0x48, 2, |args| match args {
+        [Number(n), Number(decimals)] => {
+            let digits = count(*decimals)?;
+            (digits <= usize::from(crate::sheet::MAX_DECIMALS))
+                .then(|| Text(format!("{n:.digits$}")))
+        }
+        _ => None,
+    }),
+    TextFunction::new("@MID", 0x49, 3, |args| match args {
+        [Text(s), Number(start), Number(n)] => Some(Text(
+            s.chars().skip(count(*start)?).take(count(*n)?).collect(),
+        )),
+        _ => None,
+    }),
+    TextFunction::new("@FIND", 0x4c, 3, |args| match args {
+        [Text(needle), Text(s), Number(start)] => {
+            let start = count(*start)?;
+            let byte = if start == 0 {
+                0
+            } else {
+                let (index, ch) = s.char_indices().nth(start - 1)?;
+                index + ch.len_utf8()
+            };
+            let pos = s[byte..].find(needle)?;
+            Some(Number((start + s[byte..byte + pos].chars().count()) as f64))
+        }
+        _ => None,
+    }),
+    TextFunction::new("@REPEAT", 0x65, 2, |args| match args {
+        [Text(s), Number(n)] => {
+            let n = count(*n)?;
+            (s.len().checked_mul(n)? <= MAX_TEXT_BYTES).then(|| Text(s.repeat(n)))
+        }
+        _ => None,
+    }),
+    TextFunction::new("@UPPER", 0x66, 1, |args| match args {
+        [Text(s)] => Some(CalcValue::text(s.to_uppercase())),
+        _ => None,
+    }),
+    TextFunction::new("@LOWER", 0x67, 1, |args| match args {
+        [Text(s)] => Some(CalcValue::text(s.to_lowercase())),
+        _ => None,
+    }),
+    TextFunction::new("@LEFT", 0x68, 2, |args| match args {
+        [Text(s), Number(n)] => Some(Text(s.chars().take(count(*n)?).collect())),
+        _ => None,
+    }),
+    TextFunction::new("@RIGHT", 0x69, 2, |args| match args {
+        [Text(s), Number(n)] => {
+            let start = s.chars().count().saturating_sub(count(*n)?);
+            Some(Text(s.chars().skip(start).collect()))
+        }
+        _ => None,
+    }),
+    TextFunction::new("@PROPER", 0x6b, 1, |args| match args {
+        [Text(s)] => {
+            let mut result = String::new();
+            let mut first = true;
+            for ch in s.chars() {
+                if first {
+                    result.extend(ch.to_uppercase());
+                } else {
+                    result.extend(ch.to_lowercase());
+                }
+                first = !ch.is_alphabetic();
+            }
+            Some(CalcValue::text(result))
+        }
+        _ => None,
+    }),
+    TextFunction::new("@TRIM", 0x6d, 1, |args| match args {
+        [Text(s)] => Some(Text(
+            s.split(' ')
+                .filter(|word| !word.is_empty())
+                .collect::<Vec<_>>()
+                .join(" "),
+        )),
+        _ => None,
+    }),
+    TextFunction::new("@EXACT", 0x71, 2, |args| match args {
+        [Text(a), Text(b)] => Some(Number(f64::from(a == b))),
+        _ => None,
+    }),
+];
+
+fn count(n: f64) -> Option<usize> {
+    (n.is_finite() && n >= 0.0 && n.fract() == 0.0).then_some(n as usize)
+}
+
+fn parse_number(text: &str) -> Option<f64> {
+    let text = text.trim();
+    if text.is_empty() {
+        return Some(0.0);
+    }
+    let (sign, text) = match text.as_bytes()[0] {
+        b'+' => (1.0, &text[1..]),
+        b'-' => (-1.0, &text[1..]),
+        b'(' => (-1.0, text.strip_prefix('(')?.strip_suffix(')')?),
+        _ => (1.0, text),
+    };
+    let text = text.strip_prefix('$').unwrap_or(text);
+    let (text, scale) = text.strip_suffix('%').map_or((text, 1.0), |n| (n, 100.0));
+    let number = if let Some((whole, fraction)) = text.split_once(' ') {
+        let whole = whole.parse::<u64>().ok()?;
+        whole as f64 + parse_fraction(fraction)?
+    } else if text.contains('/') {
+        parse_fraction(text)?
+    } else {
+        let number = if let Some((whole, fraction)) = text.split_once('.') {
+            format!("{}.{}", ungroup_number(whole)?, fraction)
+        } else {
+            ungroup_number(text)?
+        };
+        if !number
+            .as_bytes()
+            .first()
+            .is_some_and(|b| b.is_ascii_digit() || *b == b'.')
+        {
+            return None;
+        }
+        number.parse::<f64>().ok()?
+    };
+    Some(sign * number / scale)
+}
+
+fn parse_fraction(text: &str) -> Option<f64> {
+    let (numerator, denominator) = text.split_once('/')?;
+    Some(numerator.parse::<u64>().ok()? as f64 / denominator.parse::<u64>().ok()? as f64)
+}
+
+fn ungroup_number(text: &str) -> Option<String> {
+    if !text.contains(',') {
+        return Some(text.to_owned());
+    }
+    let (first, rest) = text.split_once(',')?;
+    (!first.is_empty()
+        && first.len() <= 3
+        && first.bytes().all(|b| b.is_ascii_digit())
+        && rest
+            .split(',')
+            .all(|group| group.len() == 3 && group.bytes().all(|b| b.is_ascii_digit())))
+    .then(|| text.replace(',', ""))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -283,6 +531,8 @@ impl AggregateValues {
                 self.max = self.max.max(n);
                 self.count += 1;
             }
+            CalcValue::Text(_) if self.function == Aggregate::Count => self.count += 1,
+            CalcValue::Text(_) => {}
         }
     }
 
@@ -368,6 +618,7 @@ fn tokenize(source: &str) -> Result<Vec<(Kind, Range<usize>)>, ParseError> {
                 Kind::Function
             }
             b'+' => Kind::Operator(Binary::Add),
+            b'&' => Kind::Operator(Binary::Concat),
             b'-' => Kind::Operator(Binary::Sub),
             b'*' => Kind::Operator(Binary::Mul),
             b'/' => Kind::Operator(Binary::Div),
@@ -448,16 +699,20 @@ impl Parser<'_> {
                 let number = self.source[span].parse::<f64>().map_err(|_| ParseError)?;
                 Expr::Value(CalcValue::finite(number))
             }
-            Kind::Text => Expr::Text(
+            Kind::Text => Expr::Value(CalcValue::Text(
                 self.source[span][1..]
                     .strip_suffix('"')
                     .unwrap()
                     .replace("\"\"", "\""),
-            ),
+            )),
             Kind::Reference => Expr::Reference(Some(self.reference(span)?)),
             Kind::InvalidRef => Expr::Reference(None),
-            Kind::Operator(Binary::Add) => Expr::Unary(Unary::Plus, Box::new(self.expression(4)?)),
-            Kind::Operator(Binary::Sub) => Expr::Unary(Unary::Minus, Box::new(self.expression(4)?)),
+            Kind::Operator(Binary::Add) => {
+                Expr::Unary(Unary::Plus, Box::new(self.expression(SIGN_PRECEDENCE)?))
+            }
+            Kind::Operator(Binary::Sub) => {
+                Expr::Unary(Unary::Minus, Box::new(self.expression(SIGN_PRECEDENCE)?))
+            }
             Kind::Open => {
                 let expr = self.expression(0)?;
                 self.expect(Kind::Close)?;
@@ -527,7 +782,20 @@ impl Parser<'_> {
             "@MIN" => self.aggregate(Aggregate::Min)?,
             "@MAX" => self.aggregate(Aggregate::Max)?,
             "@COUNT" => self.aggregate(Aggregate::Count)?,
-            _ => return Err(ParseError),
+            _ => {
+                let function = TEXT_FUNCTIONS
+                    .iter()
+                    .find(|function| function.name == name)
+                    .ok_or(ParseError)?;
+                let mut args = Vec::with_capacity(usize::from(function.arity));
+                for index in 0..function.arity {
+                    if index > 0 {
+                        self.expect(Kind::Comma)?;
+                    }
+                    args.push(self.expression(0)?);
+                }
+                Expr::TextFunction(function, args)
+            }
         };
         self.expect(Kind::Close)?;
         Ok(expr)
@@ -578,17 +846,33 @@ enum Task<'a> {
     Unary(Unary),
     Binary(Binary),
     If(&'a Expr, &'a Expr),
+    TextFunction(&'static TextFunction),
     Aggregate(Box<AggregateTask<'a>>),
+}
+
+enum Operand {
+    Blank,
+    Value(CalcValue),
+}
+
+impl Operand {
+    fn value(self) -> CalcValue {
+        match self {
+            Self::Blank => CalcValue::Number(0.0),
+            Self::Value(value) => value,
+        }
+    }
 }
 
 pub(crate) fn recalculate(
     cells: &BTreeMap<Address, Cell>,
     formulas: &BTreeMap<Address, Formula>,
+    cached: HashMap<Address, CalcValue>,
 ) -> (HashMap<Address, CalcValue>, bool) {
     let mut calculator = Calculator {
         cells,
         formulas,
-        cached: HashMap::with_capacity(formulas.len()),
+        cached,
         active: HashSet::new(),
         circular: false,
         tasks: Vec::new(),
@@ -609,7 +893,7 @@ struct Calculator<'a> {
     active: HashSet<Address>,
     circular: bool,
     tasks: Vec<Task<'a>>,
-    values: Vec<CalcValue>,
+    values: Vec<Operand>,
 }
 
 impl<'a> Calculator<'a> {
@@ -622,7 +906,9 @@ impl<'a> Calculator<'a> {
                     continue;
                 }
                 Task::Cache(address) => {
-                    self.cached.insert(address, *self.values.last().unwrap());
+                    let value = self.pop_value();
+                    self.values.push(Operand::Value(value.clone()));
+                    self.cached.insert(address, value);
                     self.active.remove(&address);
                     continue;
                 }
@@ -630,33 +916,44 @@ impl<'a> Calculator<'a> {
                     self.evaluate(expr);
                     continue;
                 }
-                Task::Unary(op) => op.apply(self.values.pop().unwrap()),
+                Task::Unary(op) => op.apply(self.pop_value()),
                 Task::Binary(op) => {
-                    let right = self.values.pop().unwrap();
-                    op.apply(self.values.pop().unwrap(), right)
+                    let right = self.pop_value();
+                    op.apply(self.pop_value(), right)
                 }
-                Task::If(yes, no) => match self.values.pop().unwrap() {
-                    CalcValue::Number(value) => {
-                        self.tasks
-                            .push(Task::Evaluate(if value != 0.0 { yes } else { no }));
+                Task::If(yes, no) => match self.pop_value() {
+                    CalcValue::Number(n) if n != 0.0 => {
+                        self.tasks.push(Task::Evaluate(yes));
+                        continue;
+                    }
+                    CalcValue::Number(_) | CalcValue::Text(_) => {
+                        self.tasks.push(Task::Evaluate(no));
                         continue;
                     }
                     error => error,
                 },
+                Task::TextFunction(function) => {
+                    let start = self.values.len() - usize::from(function.arity);
+                    function.apply(self.values.drain(start..))
+                }
                 Task::Aggregate(mut aggregate) => {
-                    aggregate.values.add(self.values.pop().unwrap());
+                    aggregate.values.add(self.pop_value());
                     self.advance_aggregate(aggregate);
                     continue;
                 }
             };
-            self.values.push(value);
+            self.values.push(Operand::Value(value));
         }
         self.values.clear();
     }
 
+    fn pop_value(&mut self) -> CalcValue {
+        self.values.pop().unwrap().value()
+    }
+
     fn visit(&mut self, address: Address) {
         let value = if let Some(value) = self.cached.get(&address) {
-            *value
+            value.clone()
         } else if let Some(formula) = self.formulas.get(&address) {
             if self.active.insert(address) {
                 self.tasks.push(Task::Cache(address));
@@ -672,28 +969,28 @@ impl<'a> Calculator<'a> {
                 .and_then(|cell| cell.content.as_ref())
             {
                 Some(CellContent::Number(value)) => CalcValue::finite(*value),
-                Some(CellContent::Formula { cached, .. }) => *cached,
-                _ => CalcValue::Number(0.0),
+                Some(CellContent::Label { text, .. }) => CalcValue::Text(text.clone()),
+                Some(CellContent::Formula { cached, .. }) => cached.clone(),
+                None => {
+                    self.values.push(Operand::Blank);
+                    return;
+                }
             }
         };
-        self.values.push(value);
+        self.values.push(Operand::Value(value));
     }
 
     fn evaluate(&mut self, expr: &'a Expr) {
         match expr {
-            Expr::Value(value) => self.values.push(*value),
+            Expr::Value(value) => self.values.push(Operand::Value(value.clone())),
             Expr::Reference(Some(reference)) => self.tasks.push(Task::Visit(reference.address)),
-            Expr::Reference(None) | Expr::Text(_) => self.values.push(CalcValue::Err),
+            Expr::Reference(None) => self.values.push(Operand::Value(CalcValue::Err)),
             Expr::Group(expr) => self.tasks.push(Task::Evaluate(expr)),
             Expr::Unary(op, expr) => {
                 self.tasks.push(Task::Unary(*op));
                 self.tasks.push(Task::Evaluate(expr));
             }
             Expr::Binary(op, lhs, rhs) => {
-                if let Some(value) = self.compare_text(*op, lhs, rhs) {
-                    self.values.push(value);
-                    return;
-                }
                 self.tasks.push(Task::Binary(*op));
                 self.tasks.push(Task::Evaluate(rhs));
                 self.tasks.push(Task::Evaluate(lhs));
@@ -701,6 +998,10 @@ impl<'a> Calculator<'a> {
             Expr::If(condition, yes, no) => {
                 self.tasks.push(Task::If(yes, no));
                 self.tasks.push(Task::Evaluate(condition));
+            }
+            Expr::TextFunction(function, args) => {
+                self.tasks.push(Task::TextFunction(function));
+                self.tasks.extend(args.iter().rev().map(Task::Evaluate));
             }
             Expr::Aggregate(function, args) => {
                 let aggregate = Box::new(AggregateTask {
@@ -713,43 +1014,10 @@ impl<'a> Calculator<'a> {
         }
     }
 
-    fn compare_text(&self, op: Binary, lhs: &Expr, rhs: &Expr) -> Option<CalcValue> {
-        let a = self.text_operand(lhs);
-        let b = self.text_operand(rhs);
-        let (a, b) = match (a, b) {
-            (None, None) => return None,
-            (Some(a), Some(b)) => (a, b),
-            _ => return None,
-        };
-        let value = match op {
-            Binary::Equal => a == b,
-            Binary::NotEqual => a != b,
-            Binary::Less => a < b,
-            Binary::LessEqual => a <= b,
-            Binary::Greater => a > b,
-            Binary::GreaterEqual => a >= b,
-            _ => return None,
-        };
-        Some(CalcValue::Number(f64::from(value)))
-    }
-
-    fn text_operand<'b>(&'b self, expr: &'b Expr) -> Option<&'b str> {
-        match expr.ungrouped() {
-            Expr::Text(text) => Some(text),
-            Expr::Reference(Some(reference)) => {
-                match self.cells.get(&reference.address)?.content.as_ref()? {
-                    CellContent::Label { text, .. } => Some(text),
-                    _ => None,
-                }
-            }
-            _ => None,
-        }
-    }
-
     // One continuation per aggregate keeps evaluation bounded even for overlapping ranges.
     fn advance_aggregate(&mut self, mut aggregate: Box<AggregateTask<'a>>) {
         let Some(task) = aggregate.next(self.cells) else {
-            self.values.push(aggregate.values.result());
+            self.values.push(Operand::Value(aggregate.values.result()));
             return;
         };
         self.tasks.push(Task::Aggregate(aggregate));
@@ -779,7 +1047,7 @@ impl<'a> AggregateTask<'a> {
             match self.args.next()? {
                 Argument::Scalar(expr)
                     if matches!(self.values.function, Aggregate::Count)
-                        && matches!(expr.ungrouped(), Expr::Reference(Some(_)) | Expr::Text(_)) =>
+                        && matches!(expr.ungrouped(), Expr::Reference(Some(_))) =>
                 {
                     // A single address is an argument even when its cell is blank.
                     self.values.count += 1;

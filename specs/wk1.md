@@ -12,11 +12,14 @@ The target is the DOS Lotus 1-2-3 Release 2.x WK1 layout with version word `0x04
 | NUMBER (`0x000E`) | Format byte, column, row, and eight little-endian IEEE 754 binary64 bytes. The payload is exactly 13 bytes. |
 | LABEL (`0x000F`) | Format byte, column, row, one original label prefix byte, and label bytes ending in a zero byte. |
 | FORMULA (`0x0010`) | Format byte, column, row, eight little-endian cached-result bytes, a little-endian 16-bit token length, and exactly that many token bytes. |
+| STRING (`0x0021` for Stage 2E output, `0x0033` also accepted on input) | Format byte, column, row, and the CP437 string terminated by one zero byte. An empty string has only the terminator after the location. |
 | EOF (`0x0001`) | Empty final record. |
 
 Every record is framed by a little-endian 16-bit opcode and 16-bit payload length. The supported grid bounds are 256 columns and 8,192 rows. The parser checks every framing boundary and accepts up to 16 MiB and 100,000 records per input.
 
-The inspection commands list INTEGER, NUMBER, LABEL, and FORMULA records in physical file order, and count other records as skipped. NUMBER records and FORMULA caches retain their complete binary64 bit pattern, including signed zero and NaN payloads. In a FORMULA cache, `7FF0000000000000` and `FFF0000000000000` represent `ERR` and `NA`. The `formulas` command reports the original token bytes.
+The inspection commands list INTEGER, NUMBER, LABEL, and FORMULA records in physical file order, and count other records as skipped. NUMBER records and FORMULA caches retain their complete binary64 bit pattern, including signed zero and NaN payloads. In a FORMULA cache, `7FF0000000000000` and `FFF0000000000000` represent `ERR` and `NA` when no STRING record supplies the result. The `formulas` command reports the raw cache bits and original token bytes. The `cells` command shows a paired STRING value on the formula row with the same escaping as labels.
+
+The Stage 2E writer stores a text formula cache with sentinel bits `7FF0000000000000` and writes its STRING record immediately after the FORMULA record. The reader pairs only an immediately adjacent STRING at the same column and row with exactly one final zero byte. It counts the STRING as a companion record in the skipped-record total. The stored text is visible when the worksheet opens, and supported formulas recalculate on edits or F9. Public WK1 readers identify `0x0033` as the string record, and Gnumeric checks a nonnumeric binary64 pattern before reading it. The `0x0021` writer profile is covered by synthetic tests and has no Lotus DOS reference verification. [Gnumeric record identifiers](https://github.com/GNOME/gnumeric/blob/master/plugins/lotus-123/lotus-types.h) · [Gnumeric formula cache reader](https://github.com/GNOME/gnumeric/blob/master/plugins/lotus-123/lotus.c)
 
 Interactive import uses the last cell record at an address, CP437 text, and column widths and blank formats. Save writes the worksheet records in the table. Numeric formats include Fixed (`0x00`–`0x0F`), Currency (`0x20`–`0x2F`), Percent (`0x30`–`0x3F`), and General (`0x71`). New general-format labels use `0x75`. Save preserves unchanged format and label prefix bytes. Other metadata and later worksheet versions are outside this profile. [LibreOffice format and record comparison](https://github.com/LibreOffice/core/tree/master/sc/source/filter/lotus)
 
@@ -26,6 +29,24 @@ The interactive RPN codec uses `0x00` for binary64 constants, `0x05` for signed 
 
 Unary minus uses `0x08` and unary plus uses `0x17`. The contiguous opcodes `0x09` through `0x13` encode `+`, `-`, `*`, `/`, `^`, `=`, `<>`, `<=`, `>=`, `<`, and `>` in that order. The codec handles `@NA`, `@ERR`, `@ABS`, `@INT`, `@IF`, `@ROUND`, and `@SUM` through `@MAX`. The five aggregate opcodes carry an argument-count byte. [LibreOffice opcode table](https://github.com/LibreOffice/core/blob/master/sc/source/filter/lotus/lotform.cxx)
 
-The worksheet recalculates decoded formulas. An unsupported or malformed token stream retains its original bytes and cached value. If a copy shifts a reference outside the grid, the editor shows `#REF!` and the writer encodes the invalid operand as `@ERR`.
+Stage 2E encodes binary `&` as `0x16`. The public LibreOffice and Gnumeric WK1 tables assign that byte to logical NOT. Interoperability of this concatenation encoding with Lotus DOS remains unverified. String function opcodes are fixed-arity and follow the public tables below. `@IF` uses its existing opcode `0x3B` for numeric and text results. [LibreOffice opcode table](https://github.com/LibreOffice/core/blob/master/sc/source/filter/lotus/lotform.cxx) · [Gnumeric function table](https://github.com/GNOME/gnumeric/blob/master/plugins/lotus-123/lotus-formula.c)
+
+| Opcode | Function | Arguments |
+| --- | --- | ---: |
+| `0x46` | `@LENGTH` | 1 |
+| `0x47` | `@VALUE` | 1 |
+| `0x48` | `@STRING` | 2 |
+| `0x49` | `@MID` | 3 |
+| `0x4C` | `@FIND` | 3 |
+| `0x65` | `@REPEAT` | 2 |
+| `0x66` | `@UPPER` | 1 |
+| `0x67` | `@LOWER` | 1 |
+| `0x68` | `@LEFT` | 2 |
+| `0x69` | `@RIGHT` | 2 |
+| `0x6B` | `@PROPER` | 1 |
+| `0x6D` | `@TRIM` | 1 |
+| `0x71` | `@EXACT` | 2 |
+
+The worksheet recalculates decoded formulas. An unsupported or malformed token stream retains its original bytes and cached value. If a copy shifts a reference outside the grid, the editor shows `#REF!` and the writer encodes the invalid operand as `@ERR`. Concatenation, repetition, and case transformations limit expanded results to 4,096 UTF-8 bytes in memory. Writing WK1 requires strings representable in CP437.
 
 The version signature and format family are documented in the [file format identification rules](https://github.com/file/file/blob/master/magic/Magdir/msdos). The [Gnumeric Lotus record identifiers](https://github.com/GNOME/gnumeric/blob/master/plugins/lotus-123/lotus-types.h) and [import layout](https://github.com/GNOME/gnumeric/blob/master/plugins/lotus-123/lotus.c) provide comparison evidence for typed payload fields and label prefixes. The signature is shared by related worksheet variants, so use documented provenance to identify the generating product.

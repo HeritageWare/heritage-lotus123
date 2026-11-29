@@ -11,6 +11,7 @@ description = "Interactive spreadsheet and WK1 inspection for Lotus 1-2-3 workfl
 publish = false
 
 [dependencies]
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
 heritage-dos-console = { path = "../heritage-dos-console" }
 
 [lints.rust]

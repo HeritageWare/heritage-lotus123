@@ -1,7 +1,7 @@
 //! Sparse in-memory worksheet and import of supported WK1 cells.
 
 use std::cmp::Ordering;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::error::Error;
 use std::fmt;
 use std::path::Path;
@@ -161,9 +161,14 @@ impl Format {
     }
 
     pub fn display(self, value: CalcValue) -> String {
+        self.display_value(&value)
+    }
+
+    fn display_value(self, value: &CalcValue) -> String {
         let n = match value {
             CalcValue::Err => return "ERR".to_owned(),
             CalcValue::Na => return "NA".to_owned(),
+            CalcValue::Text(text) => return text.clone(),
             CalcValue::Number(n) => n,
         };
         match self {
@@ -208,7 +213,7 @@ impl CellContent {
             Self::Number(value) => value.to_string(),
             Self::Label { prefix, text } => format!("{prefix}{text}"),
             Self::Formula { source, cached } if source.is_empty() => {
-                Format::General.display(*cached)
+                Format::General.display_value(cached)
             }
             Self::Formula { source, .. } => source.clone(),
         }
@@ -219,6 +224,40 @@ impl CellContent {
 pub struct Cell {
     pub content: Option<CellContent>,
     pub format: Format,
+}
+
+impl Cell {
+    /// Return the visible characters and their offset within the column.
+    pub(crate) fn display_field(&self, width: usize) -> Option<(String, usize)> {
+        let (text, alignment) = match self.content.as_ref()? {
+            CellContent::Label { prefix, text } => (text.as_str(), *prefix),
+            CellContent::Formula {
+                cached: CalcValue::Text(text),
+                ..
+            } => (text.as_str(), '\''),
+            content => {
+                let text = match content {
+                    CellContent::Number(n) => self.format.display(CalcValue::Number(*n)),
+                    CellContent::Formula { cached, .. } => self.format.display_value(cached),
+                    CellContent::Label { .. } => unreachable!(),
+                };
+                return Some(if text.len() <= width {
+                    let offset = width - text.len();
+                    (text, offset)
+                } else {
+                    ("*".repeat(width), 0)
+                });
+            }
+        };
+        let text: String = text.chars().take(width).collect();
+        let spare = width - text.chars().count();
+        let offset = match alignment {
+            '"' => spare,
+            '^' => spare / 2,
+            _ => 0,
+        };
+        Some((text, offset))
+    }
 }
 
 #[derive(Clone, Default)]
@@ -257,16 +296,18 @@ impl Sheet {
 
     pub fn from_wk1(worksheet: &Worksheet<'_>) -> Self {
         let mut sheet = Self::default();
+        let mut string_caches = HashMap::new();
         for (&col, &width) in &worksheet.widths {
             sheet.set_column_width(col, if width == 0 { DEFAULT_WIDTH } else { width });
         }
-        for cell in worksheet.cells() {
+        for (index, cell) in worksheet.cells().iter().enumerate() {
             let address = Address::new(cell.column, cell.row).unwrap();
             let mut meta = CellMetadata {
                 format: Some(cell.format),
                 ..CellMetadata::default()
             };
             sheet.formulas.remove(&address);
+            string_caches.remove(&address);
             let content = match cell.value {
                 Value::Integer(value) => CellContent::Number(f64::from(value)),
                 Value::Number { bits } => CellContent::Number(f64::from_bits(bits)),
@@ -295,14 +336,23 @@ impl Sheet {
                     } else {
                         String::new()
                     };
-                    CellContent::Formula {
-                        source,
-                        cached: match FormulaCache::from_bits(cached_bits) {
+                    let cached = match worksheet.formula_text(index) {
+                        Some(bytes) => {
+                            let text = bytes
+                                .iter()
+                                .map(|&byte| decode_byte(CodePage::Cp437, byte))
+                                .collect();
+                            let value = CalcValue::Text(text);
+                            string_caches.insert(address, value.clone());
+                            value
+                        }
+                        None => match FormulaCache::from_bits(cached_bits) {
                             FormulaCache::Binary64(bits) => CalcValue::Number(f64::from_bits(bits)),
                             FormulaCache::Error => CalcValue::Err,
                             FormulaCache::NotAvailable => CalcValue::Na,
                         },
-                    }
+                    };
+                    CellContent::Formula { source, cached }
                 }
             };
             sheet.cells.insert(
@@ -316,6 +366,7 @@ impl Sheet {
         }
         for (&address, &format) in &worksheet.blank_formats {
             sheet.formulas.remove(&address);
+            string_caches.remove(&address);
             sheet.cells.insert(
                 address,
                 Cell {
@@ -331,7 +382,7 @@ impl Sheet {
                 },
             );
         }
-        sheet.calculate();
+        sheet.calculate_with_caches(string_caches);
         sheet
     }
 
@@ -642,7 +693,11 @@ impl Sheet {
     }
 
     pub fn calculate(&mut self) {
-        let (results, circular) = formula::recalculate(&self.cells, &self.formulas);
+        self.calculate_with_caches(HashMap::with_capacity(self.formulas.len()));
+    }
+
+    fn calculate_with_caches(&mut self, caches: HashMap<Address, CalcValue>) {
+        let (results, circular) = formula::recalculate(&self.cells, &self.formulas, caches);
         self.circular = circular;
         for (address, result) in results {
             if let Some(CellContent::Formula { cached, .. }) = self
@@ -684,7 +739,13 @@ impl SortKey {
                     ..
                 },
             ) => Self::Number(*n),
-            Some(CellContent::Label { text, .. }) => Self::Text(text.to_ascii_uppercase()),
+            Some(
+                CellContent::Label { text, .. }
+                | CellContent::Formula {
+                    cached: CalcValue::Text(text),
+                    ..
+                },
+            ) => Self::Text(text.to_ascii_uppercase()),
             Some(CellContent::Formula { .. }) => Self::Error,
             None => Self::Blank,
         }
@@ -718,7 +779,7 @@ mod tests {
             .and_then(|cell| cell.content.as_ref())
         {
             Some(CellContent::Number(value)) => CalcValue::Number(*value),
-            Some(CellContent::Formula { cached, .. }) => *cached,
+            Some(CellContent::Formula { cached, .. }) => cached.clone(),
             cell => panic!("expected numeric content in {name}, got {cell:?}"),
         }
     }
@@ -805,6 +866,76 @@ mod tests {
         }
         assert!(sheet.enter(address("D1"), "@SUM(A1..)").is_err());
         assert_eq!(value(&sheet, "D1"), CalcValue::Number(-4.0));
+    }
+
+    #[test]
+    fn evaluates_string_functions_and_recalculates_typed_dependencies() {
+        let mut sheet = Sheet::default();
+        put(&mut sheet, "A1", "'Café");
+        put(&mut sheet, "A2", "12.5");
+        for (source, expected) in [
+            ("+\"Item: \"&A1", "Item: Café"),
+            ("@LEFT(A1,3)", "Caf"),
+            ("@RIGHT(A1,2)", "fé"),
+            ("@MID(A1,0,2)", "Ca"),
+            ("@MID(A1,3,10)", "é"),
+            ("@MID(A1,4,1)", ""),
+            ("@UPPER(A1)&\"!\"", "CAFÉ!"),
+            ("@LOWER(A1)", "café"),
+            ("@PROPER(\"354-a BABCOCK\")", "354-A Babcock"),
+            ("@TRIM(\"  one   two  \")", "one two"),
+            ("@REPEAT(@RIGHT(A1,1),3)", "ééé"),
+            ("@STRING(A2,2)", "12.50"),
+            ("@IF(A2>=10,A1,@ERR)", "Café"),
+        ] {
+            put(&mut sheet, "B1", source);
+            assert_eq!(
+                value(&sheet, "B1"),
+                CalcValue::Text(expected.to_owned()),
+                "{source}"
+            );
+        }
+        for (source, expected) in [
+            ("@LENGTH(A1)", 4.0),
+            ("@FIND(\"o\",\"écho echo\",4)", 8.0),
+            ("@VALUE(\" ($1,234.50) \")", -1234.50),
+            ("@VALUE(\"49 3/4\")", 49.75),
+            ("@VALUE(\"85%\")", 0.85),
+            ("@VALUE(\"4.567E2\")", 456.7),
+            ("@VALUE(A3)", 0.0),
+            ("@EXACT(A1,\"café\")", 0.0),
+            ("@EXACT(A1,\"Café\")", 1.0),
+            ("@IF(0,@ERR,@VALUE(@STRING(A2,2)))", 12.5),
+            ("@COUNT(A1..B1)", 2.0),
+        ] {
+            put(&mut sheet, "C1", source);
+            let actual = value(&sheet, "C1");
+            let CalcValue::Number(actual) = actual else {
+                panic!("{source}: {actual:?}")
+            };
+            assert!((actual - expected).abs() < 1e-12, "{source}: {actual}");
+        }
+        for source in [
+            "@FIND(\"CAFÉ\",A1,0)",
+            "@REPEAT(A1,10000000000)",
+            "@MID(A1,-1,2)",
+            "@STRING(A2,16)",
+            "@VALUE(\"3 + 7\")",
+            "@VALUE(A2)",
+            "+\"text\"&A2",
+        ] {
+            put(&mut sheet, "C1", source);
+            assert_eq!(value(&sheet, "C1"), CalcValue::Err, "{source}");
+        }
+        put(&mut sheet, "C1", "@UPPER(B1)");
+        put(&mut sheet, "D1", "@IF(A2>10,C1,0)");
+        put(&mut sheet, "E1", "@COUNT(B1..C1)");
+        put(&mut sheet, "A1", "'plum");
+        assert_eq!(value(&sheet, "D1"), CalcValue::Text("PLUM".to_owned()));
+        assert_eq!(value(&sheet, "E1"), CalcValue::Number(2.0));
+        put(&mut sheet, "A2", "5");
+        assert_eq!(value(&sheet, "D1"), CalcValue::Number(0.0));
+        assert_eq!(value(&sheet, "B1"), CalcValue::Err);
     }
 
     #[test]
