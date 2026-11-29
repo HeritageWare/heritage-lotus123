@@ -1,12 +1,14 @@
 //! Formula bytecode for the WK1 0x0406 profile.
 
+use std::collections::HashMap;
+
 use heritage_dos_console::{CodePage, decode_byte};
 
 use super::{
     Aggregate, Argument, Binary, CalcValue, Expr, Formula, MAX_SOURCE_BYTES, MAX_TOKENS,
     ParseError, Reference, SIGN_PRECEDENCE, TEXT_FUNCTIONS, Unary,
 };
-use crate::sheet::{Address, COLUMNS, ROWS};
+use crate::sheet::{Address, COLUMNS, CellRange, Names, ROWS};
 use crate::wk1::{encode_text, small_integer};
 
 const NUMBER: u8 = 0x00;
@@ -49,11 +51,45 @@ const OPERATORS: [(Binary, &str); 11] = [
 ];
 const FIRST_OPERATOR: u8 = 0x09;
 
+#[derive(Default)]
+pub(crate) struct NamedReferences<'a>(HashMap<CellRange, Option<&'a str>>);
+
+impl<'a> NamedReferences<'a> {
+    pub(crate) fn new(names: &'a Names) -> Self {
+        let mut references = HashMap::with_capacity(names.len());
+        for (name, &range) in names {
+            if !name.starts_with('\\') {
+                references
+                    .entry(range)
+                    .and_modify(|name| *name = None)
+                    .or_insert(Some(name.as_str()));
+            }
+        }
+        Self(references)
+    }
+
+    fn lookup(&self, first: Reference, last: Reference) -> Option<&str> {
+        if first.fixed_col && first.fixed_row && last.fixed_col && last.fixed_row {
+            self.0
+                .get(&CellRange::new(first.address, last.address))
+                .copied()
+                .flatten()
+        } else {
+            None
+        }
+    }
+}
+
 impl Formula {
-    pub(crate) fn from_wk1(tokens: &[u8], origin: Address) -> Result<(String, Self), ParseError> {
+    pub(crate) fn from_wk1(
+        tokens: &[u8],
+        origin: Address,
+        names: &NamedReferences<'_>,
+    ) -> Result<(String, Self), ParseError> {
         let source = Decoder {
             tokens,
             origin,
+            names,
             stack: Vec::new(),
         }
         .decode()?;
@@ -61,9 +97,9 @@ impl Formula {
         Ok((source, formula))
     }
 
-    pub(crate) fn to_wk1(&self, origin: Address) -> Result<Vec<u8>, ParseError> {
+    pub(crate) fn to_wk1(&self, origin: Address, names: &Names) -> Result<Vec<u8>, ParseError> {
         let mut tokens = Vec::new();
-        emit(&self.root, origin, &mut tokens)?;
+        emit(&self.root, origin, names, &mut tokens)?;
         tokens.push(END);
         Ok(tokens)
     }
@@ -112,6 +148,7 @@ impl Infix {
 struct Decoder<'a> {
     tokens: &'a [u8],
     origin: Address,
+    names: &'a NamedReferences<'a>,
     stack: Vec<Infix>,
 }
 
@@ -126,8 +163,25 @@ impl Decoder<'_> {
                 NUMBER => Infix::number(f64::from_le_bytes(self.read()?))?,
                 INTEGER => Infix::number(f64::from(i16::from_le_bytes(self.read()?)))?,
                 STRING => Infix::atom(self.string()?),
-                CELL => Infix::atom(self.reference()?),
-                RANGE => Infix::atom(format!("{}..{}", self.reference()?, self.reference()?)),
+                CELL => {
+                    let reference = self.reference()?;
+                    Infix::atom(
+                        self.names
+                            .lookup(reference, reference)
+                            .map_or_else(|| reference.shifted(0, 0), str::to_owned),
+                    )
+                }
+                RANGE => {
+                    let first = self.reference()?;
+                    let last = self.reference()?;
+                    let name = (first.address != last.address)
+                        .then(|| self.names.lookup(first, last))
+                        .flatten();
+                    Infix::atom(name.map_or_else(
+                        || format!("{}..{}", first.shifted(0, 0), last.shifted(0, 0)),
+                        str::to_owned,
+                    ))
+                }
                 GROUP => Infix::atom(format!("({})", self.pop()?.text)),
                 NEGATIVE | POSITIVE => {
                     let sign = if opcode == NEGATIVE { '-' } else { '+' };
@@ -190,7 +244,7 @@ impl Decoder<'_> {
         self.stack.pop().ok_or(ParseError)
     }
 
-    fn reference(&mut self) -> Result<String, ParseError> {
+    fn reference(&mut self) -> Result<Reference, ParseError> {
         let col = u16::from_le_bytes(self.read()?);
         let row = u16::from_le_bytes(self.read()?);
         let (col, fixed_col) = coordinate(col, self.origin.col(), COLUMNS).ok_or(ParseError)?;
@@ -200,8 +254,7 @@ impl Decoder<'_> {
             address,
             fixed_col,
             fixed_row,
-        }
-        .shifted(0, 0))
+        })
     }
 
     fn string(&mut self) -> Result<String, ParseError> {
@@ -260,7 +313,7 @@ fn coordinate(word: u16, origin: u16, size: u16) -> Option<(u16, bool)> {
     Some((target, false))
 }
 
-fn emit(expr: &Expr, origin: Address, out: &mut Vec<u8>) -> Result<(), ParseError> {
+fn emit(expr: &Expr, origin: Address, names: &Names, out: &mut Vec<u8>) -> Result<(), ParseError> {
     match expr {
         Expr::Value(CalcValue::Number(n)) => {
             if let Some(value) = small_integer(*n) {
@@ -282,12 +335,13 @@ fn emit(expr: &Expr, origin: Address, out: &mut Vec<u8>) -> Result<(), ParseErro
             out.push(CELL);
             emit_reference(*reference, origin, out);
         }
+        Expr::Name(name) => emit_name(name, origin, names, out, false),
         Expr::Group(expr) => {
-            emit(expr, origin, out)?;
+            emit(expr, origin, names, out)?;
             out.push(GROUP);
         }
         Expr::Unary(op, expr) => {
-            emit(expr, origin, out)?;
+            emit(expr, origin, names, out)?;
             out.push(match op {
                 Unary::Minus => NEGATIVE,
                 Unary::Plus => POSITIVE,
@@ -296,8 +350,8 @@ fn emit(expr: &Expr, origin: Address, out: &mut Vec<u8>) -> Result<(), ParseErro
             });
         }
         Expr::Binary(op, left, right) => {
-            emit(left, origin, out)?;
-            emit(right, origin, out)?;
+            emit(left, origin, names, out)?;
+            emit(right, origin, names, out)?;
             let opcode = match op {
                 Binary::Concat => CONCAT,
                 Binary::Round => ROUND,
@@ -312,21 +366,24 @@ fn emit(expr: &Expr, origin: Address, out: &mut Vec<u8>) -> Result<(), ParseErro
             out.push(opcode);
         }
         Expr::If(condition, yes, no) => {
-            emit(condition, origin, out)?;
-            emit(yes, origin, out)?;
-            emit(no, origin, out)?;
+            emit(condition, origin, names, out)?;
+            emit(yes, origin, names, out)?;
+            emit(no, origin, names, out)?;
             out.push(IF);
         }
         Expr::TextFunction(function, args) => {
             for arg in args {
-                emit(arg, origin, out)?;
+                emit(arg, origin, names, out)?;
             }
             out.push(function.opcode);
         }
         Expr::Aggregate(function, args) => {
             for arg in args {
                 match arg {
-                    Argument::Scalar(expr) => emit(expr, origin, out)?,
+                    Argument::Scalar(expr) => match expr.ungrouped() {
+                        Expr::Name(name) => emit_name(name, origin, names, out, true),
+                        _ => emit(expr, origin, names, out)?,
+                    },
                     Argument::Cells(first, last) => {
                         out.push(RANGE);
                         emit_reference(*first, origin, out);
@@ -349,6 +406,28 @@ fn emit(expr: &Expr, origin: Address, out: &mut Vec<u8>) -> Result<(), ParseErro
         }
     }
     Ok(())
+}
+
+fn emit_name(name: &str, origin: Address, names: &Names, out: &mut Vec<u8>, aggregate: bool) {
+    let Some((first, last)) = names.get(name).map(|range| range.endpoints()) else {
+        out.push(ERR);
+        return;
+    };
+    let absolute = |address| Reference {
+        address,
+        fixed_col: true,
+        fixed_row: true,
+    };
+    if first == last {
+        out.push(CELL);
+        emit_reference(absolute(first), origin, out);
+    } else if aggregate {
+        out.push(RANGE);
+        emit_reference(absolute(first), origin, out);
+        emit_reference(absolute(last), origin, out);
+    } else {
+        out.push(ERR);
+    }
 }
 
 fn emit_reference(reference: Reference, origin: Address, out: &mut Vec<u8>) {
@@ -374,17 +453,28 @@ mod tests {
 
     #[test]
     fn wk1_rpn_decodes_signed_constants_and_mixed_references() {
-        let (text, _) = Formula::from_wk1(&[5, 0, 0x80, 3], origin()).unwrap();
+        let (text, _) =
+            Formula::from_wk1(&[5, 0, 0x80, 3], origin(), &NamedReferences::default()).unwrap();
         assert_eq!(text, "-32768");
-        let (text, _) = Formula::from_wk1(&[1, 0, 0, 0xff, 0xbf, 3], origin()).unwrap();
+        let (text, _) = Formula::from_wk1(
+            &[1, 0, 0, 0xff, 0xbf, 3],
+            origin(),
+            &NamedReferences::default(),
+        )
+        .unwrap();
         assert_eq!(text, "$A1");
-        let (text, _) = Formula::from_wk1(&[1, 1, 0x80, 0, 0, 3], origin()).unwrap();
+        let (text, _) = Formula::from_wk1(
+            &[1, 1, 0x80, 0, 0, 3],
+            origin(),
+            &NamedReferences::default(),
+        )
+        .unwrap();
         assert_eq!(text, "C$1");
         let tokens = Formula::parse("+IV8192+$A$1")
             .unwrap()
-            .to_wk1(origin())
+            .to_wk1(origin(), &Names::new())
             .unwrap();
-        let (text, _) = Formula::from_wk1(&tokens, origin()).unwrap();
+        let (text, _) = Formula::from_wk1(&tokens, origin(), &NamedReferences::default()).unwrap();
         assert_eq!(text, "+IV8192+$A$1");
     }
 
@@ -404,14 +494,20 @@ mod tests {
             ("2>3", 0x13),
         ] {
             let bytes = [5, 2, 0, 5, 3, 0, opcode, 3];
-            let (text, formula) = Formula::from_wk1(&bytes, origin()).unwrap();
+            let (text, formula) =
+                Formula::from_wk1(&bytes, origin(), &NamedReferences::default()).unwrap();
             assert_eq!(text, source);
-            assert_eq!(formula.to_wk1(origin()).unwrap(), bytes);
+            assert_eq!(formula.to_wk1(origin(), &Names::new()).unwrap(), bytes);
         }
-        let (text, _) =
-            Formula::from_wk1(&[5, 2, 0, 5, 3, 0, 5, 4, 0, 0x0a, 0x0a, 0x17, 3], origin()).unwrap();
+        let (text, _) = Formula::from_wk1(
+            &[5, 2, 0, 5, 3, 0, 5, 4, 0, 0x0a, 0x0a, 0x17, 3],
+            origin(),
+            &NamedReferences::default(),
+        )
+        .unwrap();
         assert_eq!(text, "+(2-(3-4))");
-        let (text, _) = Formula::from_wk1(&[5, 2, 0, 4, 8, 3], origin()).unwrap();
+        let (text, _) =
+            Formula::from_wk1(&[5, 2, 0, 4, 8, 3], origin(), &NamedReferences::default()).unwrap();
         assert_eq!(text, "-(2)");
     }
 
@@ -431,13 +527,14 @@ mod tests {
             ("@MAX(A1..A3)", 0x54, Some(1)),
         ] {
             let formula = Formula::parse(source).unwrap();
-            let tokens = formula.to_wk1(origin()).unwrap();
+            let tokens = formula.to_wk1(origin(), &Names::new()).unwrap();
             if let Some(count) = count {
                 assert!(tokens.ends_with(&[opcode, count, 3]));
             } else {
                 assert!(tokens.ends_with(&[opcode, 3]));
             }
-            let (decoded, _) = Formula::from_wk1(&tokens, origin()).unwrap();
+            let (decoded, _) =
+                Formula::from_wk1(&tokens, origin(), &NamedReferences::default()).unwrap();
             assert_eq!(decoded, source);
         }
 
@@ -470,7 +567,10 @@ mod tests {
             &[0xff, 3],
             &[0x1f, 3, 0],
         ] {
-            assert!(Formula::from_wk1(tokens, origin()).is_err(), "{tokens:?}");
+            assert!(
+                Formula::from_wk1(tokens, origin(), &NamedReferences::default()).is_err(),
+                "{tokens:?}"
+            );
         }
     }
 
@@ -492,13 +592,21 @@ mod tests {
             ("@TRIM(A1)", 0x6d),
             ("@EXACT(A1,\"Café\")", 0x71),
         ] {
-            let tokens = Formula::parse(source).unwrap().to_wk1(origin()).unwrap();
+            let tokens = Formula::parse(source)
+                .unwrap()
+                .to_wk1(origin(), &Names::new())
+                .unwrap();
             assert!(tokens.ends_with(&[opcode, END]), "{source}");
-            let (decoded, _) = Formula::from_wk1(&tokens, origin()).unwrap();
+            let (decoded, _) =
+                Formula::from_wk1(&tokens, origin(), &NamedReferences::default()).unwrap();
             assert_eq!(decoded, source);
         }
-        let (source, _) =
-            Formula::from_wk1(b"\x06a\0\x06b\0\x16\x06ab\0\x0e\x03", origin()).unwrap();
+        let (source, _) = Formula::from_wk1(
+            b"\x06a\0\x06b\0\x16\x06ab\0\x0e\x03",
+            origin(),
+            &NamedReferences::default(),
+        )
+        .unwrap();
         assert_eq!(source, "(\"a\"&\"b\")=\"ab\"");
     }
 }

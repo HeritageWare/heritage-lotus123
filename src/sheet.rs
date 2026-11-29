@@ -76,7 +76,7 @@ impl fmt::Display for Address {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
 pub struct CellRange {
     first: Address,
     last: Address,
@@ -108,11 +108,40 @@ impl CellRange {
         (self.first, self.last)
     }
 
+    pub(crate) fn addresses(self) -> impl Iterator<Item = Address> {
+        (self.first.row()..=self.last.row()).flat_map(move |row| {
+            (self.first.col()..=self.last.col()).map(move |col| Address::new(col, row).unwrap())
+        })
+    }
+
     fn at(self, first: Address) -> Option<Self> {
         let col = first.col() + (self.last.col() - self.first.col());
         let row = first.row() + (self.last.row() - self.first.row());
         Some(Self::new(first, Address::new(col, row)?))
     }
+}
+
+pub(crate) type Names = BTreeMap<String, CellRange>;
+
+pub(crate) const NAME_BYTES: usize = 16;
+
+pub(crate) fn range_name(text: &str) -> Option<String> {
+    let text = text.trim();
+    let bytes = text.as_bytes();
+    let macro_name = matches!(bytes, [b'\\', letter] if letter.is_ascii_alphabetic());
+    let identifier = matches!(bytes.first(), Some(b'A'..=b'Z' | b'a'..=b'z' | b'_'))
+        && bytes
+            .iter()
+            .all(|byte| byte.is_ascii_alphanumeric() || *byte == b'_')
+        && !bytes
+            .iter()
+            .position(u8::is_ascii_digit)
+            .is_some_and(|start| {
+                start <= 2
+                    && bytes[..start].iter().all(u8::is_ascii_alphabetic)
+                    && bytes[start..].iter().all(u8::is_ascii_digit)
+            });
+    (bytes.len() <= NAME_BYTES && (macro_name || identifier)).then(|| text.to_ascii_uppercase())
 }
 
 impl fmt::Display for CellRange {
@@ -272,6 +301,7 @@ pub struct Sheet {
     formulas: BTreeMap<Address, Formula>,
     metadata: BTreeMap<Address, CellMetadata>,
     widths: [u8; COLUMNS as usize],
+    pub(crate) names: Names,
     circular: bool,
 }
 
@@ -282,6 +312,7 @@ impl Default for Sheet {
             formulas: BTreeMap::new(),
             metadata: BTreeMap::new(),
             widths: [DEFAULT_WIDTH; COLUMNS as usize],
+            names: Names::new(),
             circular: false,
         }
     }
@@ -295,7 +326,11 @@ impl Sheet {
     }
 
     pub fn from_wk1(worksheet: &Worksheet<'_>) -> Self {
-        let mut sheet = Self::default();
+        let mut sheet = Self {
+            names: worksheet.names.clone(),
+            ..Self::default()
+        };
+        let named_references = formula::NamedReferences::new(&worksheet.names);
         let mut string_caches = HashMap::new();
         for (&col, &width) in &worksheet.widths {
             sheet.set_column_width(col, if width == 0 { DEFAULT_WIDTH } else { width });
@@ -330,7 +365,12 @@ impl Sheet {
                     tokens,
                 } => {
                     meta.tokens = Some(tokens.to_vec());
-                    let source = if let Ok((source, formula)) = Formula::from_wk1(tokens, address) {
+                    let source = if let Ok((source, formula)) =
+                        Formula::from_wk1(tokens, address, &named_references)
+                    {
+                        if formula.uses_names() {
+                            meta.tokens = None;
+                        }
                         sheet.formulas.insert(address, formula);
                         source
                     } else {
@@ -406,6 +446,171 @@ impl Sheet {
         self.cells.get(&address)
     }
 
+    pub fn named_range(&self, name: &str) -> Option<CellRange> {
+        self.names.get(&range_name(name)?).copied()
+    }
+
+    pub(crate) fn resolve_range(&self, text: &str) -> Option<CellRange> {
+        CellRange::parse(text).or_else(|| self.named_range(text))
+    }
+
+    pub fn define_name(&mut self, name: &str, range: CellRange) -> Result<(), ParseError> {
+        self.names
+            .insert(range_name(name).ok_or(ParseError)?, range);
+        self.calculate();
+        Ok(())
+    }
+
+    pub fn delete_name(&mut self, name: &str) -> bool {
+        if range_name(name).is_some_and(|name| self.names.remove(&name).is_some()) {
+            self.calculate();
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn reset_names(&mut self) {
+        self.names.clear();
+        self.calculate();
+    }
+
+    pub(crate) fn name_from_labels(&mut self, range: CellRange, dx: i16, dy: i16) -> usize {
+        let definitions: Vec<_> = self
+            .addresses_in(range)
+            .into_iter()
+            .filter_map(|address| {
+                let Some(CellContent::Label { text, .. }) = &self.cells[&address].content else {
+                    return None;
+                };
+                let target = Address::new(
+                    address.col().checked_add_signed(dx)?,
+                    address.row().checked_add_signed(dy)?,
+                )?;
+                Some((range_name(text)?, CellRange::new(target, target)))
+            })
+            .collect();
+        let count = definitions.len();
+        self.names.extend(definitions);
+        self.calculate();
+        count
+    }
+
+    pub(crate) fn evaluate(&self, expression: &str) -> Result<CalcValue, ParseError> {
+        Ok(Formula::parse(expression)?.evaluate(&self.cells, &self.names))
+    }
+
+    pub(crate) fn assign(&mut self, address: Address, value: CalcValue) -> Result<(), ParseError> {
+        let content = match value {
+            CalcValue::Number(n) if n.is_finite() => CellContent::Number(n),
+            CalcValue::Text(text) => CellContent::Label { prefix: '\'', text },
+            _ => return Err(ParseError),
+        };
+        self.set_content(address, content, None);
+        self.calculate();
+        Ok(())
+    }
+
+    pub(crate) fn fill(&mut self, range: CellRange, start: f64, step: f64, stop: f64) {
+        let steps_to_stop = (stop - start) / step;
+        let last = steps_to_stop.round();
+        // Decimal inputs can move an integral step count by one binary64 position.
+        let at_integral_step =
+            last >= 1.0 && (last.next_down()..=last.next_up()).contains(&steps_to_stop);
+        for (index, address) in range.addresses().enumerate() {
+            let value = if index == 0 {
+                start
+            } else if at_integral_step && index as f64 == last {
+                stop
+            } else {
+                step.mul_add(index as f64, start)
+            };
+            if !value.is_finite() || (step > 0.0 && value > stop) || (step < 0.0 && value < stop) {
+                break;
+            }
+            self.set_content(address, CellContent::Number(value), None);
+            if value == stop {
+                break;
+            }
+        }
+        self.calculate();
+    }
+
+    pub(crate) fn extract_values(
+        &mut self,
+        output: CellRange,
+        records: &[Address],
+        columns: &[u16],
+    ) -> Result<(), String> {
+        let (first, last) = output.endpoints();
+        let Some(start) = Address::new(first.col(), first.row() + 1) else {
+            return if records.is_empty() {
+                Ok(())
+            } else {
+                Err("Query results extend beyond row 8192".to_owned())
+            };
+        };
+        if usize::from(ROWS - start.row()) < records.len() {
+            return Err("Query results extend beyond row 8192".to_owned());
+        }
+
+        let mut cells = Vec::new();
+        for (index, record) in records.iter().enumerate() {
+            for (col, &field) in (first.col()..).zip(columns) {
+                let from = Address::new(field, record.row()).unwrap();
+                let Some(cell) = self.cells.get(&from) else {
+                    continue;
+                };
+                let Some(content) = &cell.content else {
+                    continue;
+                };
+                let (content, formula) = match content {
+                    CellContent::Formula { cached, .. } => match cached {
+                        CalcValue::Number(n) => (CellContent::Number(*n), None),
+                        CalcValue::Text(text) => (
+                            CellContent::Label {
+                                prefix: '\'',
+                                text: text.clone(),
+                            },
+                            None,
+                        ),
+                        error => {
+                            let source = if *error == CalcValue::Na {
+                                "@NA"
+                            } else {
+                                "@ERR"
+                            };
+                            (
+                                CellContent::Formula {
+                                    source: source.to_owned(),
+                                    cached: error.clone(),
+                                },
+                                Some(Formula::parse(source).unwrap()),
+                            )
+                        }
+                    },
+                    content => (content.clone(), None),
+                };
+                cells.push(RelocatedCell {
+                    address: Address::new(col, start.row() + index as u16).unwrap(),
+                    cell: Cell {
+                        content: Some(content),
+                        format: cell.format,
+                    },
+                    formula,
+                    metadata: None,
+                });
+            }
+        }
+        self.clear_range(CellRange::new(
+            start,
+            Address::new(last.col(), ROWS - 1).unwrap(),
+        ));
+        self.place(cells);
+        self.calculate();
+        Ok(())
+    }
+
     pub fn column_width(&self, col: u16) -> u8 {
         self.widths[usize::from(col)]
     }
@@ -478,7 +683,7 @@ impl Sheet {
                 },
                 None,
             ),
-            first if first.is_alphabetic() => (
+            first if first.is_alphabetic() || matches!(first, '<' | '>' | '=') => (
                 CellContent::Label {
                     prefix: '\'',
                     text: input.to_owned(),
@@ -501,6 +706,7 @@ impl Sheet {
         };
 
         self.set_content(address, content, formula);
+        self.calculate();
         Ok(())
     }
 
@@ -518,6 +724,7 @@ impl Sheet {
             },
             Some(formula),
         );
+        self.calculate();
         Ok(())
     }
 
@@ -538,7 +745,6 @@ impl Sheet {
         if let Some(formula) = formula {
             self.formulas.insert(address, formula);
         }
-        self.calculate();
     }
 
     pub fn erase_cell(&mut self, address: Address) {
@@ -697,7 +903,8 @@ impl Sheet {
     }
 
     fn calculate_with_caches(&mut self, caches: HashMap<Address, CalcValue>) {
-        let (results, circular) = formula::recalculate(&self.cells, &self.formulas, caches);
+        let (results, circular) =
+            formula::recalculate(&self.cells, &self.formulas, &self.names, caches);
         self.circular = circular;
         for (address, result) in results {
             if let Some(CellContent::Formula { cached, .. }) = self
@@ -786,6 +993,55 @@ mod tests {
 
     fn put(sheet: &mut Sheet, name: &str, input: &str) {
         sheet.enter(address(name), input).unwrap();
+    }
+
+    #[test]
+    fn named_references_stay_fixed_in_copies_and_recalculate_on_name_changes() {
+        let mut sheet = Sheet::default();
+        put(&mut sheet, "A1", "3");
+        put(&mut sheet, "B1", "+RATE*A1");
+        assert_eq!(value(&sheet, "B1"), CalcValue::Err);
+
+        sheet
+            .define_name("RATE", CellRange::parse("A1").unwrap())
+            .unwrap();
+        assert_eq!(value(&sheet, "B1"), CalcValue::Number(9.0));
+        sheet.transfer(address("B1"), address("B2"), false).unwrap();
+        put(&mut sheet, "A2", "4");
+        assert_eq!(value(&sheet, "B2"), CalcValue::Number(12.0));
+
+        sheet
+            .define_name("RATE", CellRange::parse("B1").unwrap())
+            .unwrap();
+        assert!(sheet.is_circular());
+        sheet
+            .define_name("RATE", CellRange::parse("A1..A2").unwrap())
+            .unwrap();
+        assert!(!sheet.is_circular());
+        assert_eq!(value(&sheet, "B1"), CalcValue::Err);
+        put(&mut sheet, "C1", "@SUM(RATE)");
+        assert_eq!(value(&sheet, "C1"), CalcValue::Number(7.0));
+
+        assert!(
+            sheet
+                .define_name("a1", CellRange::parse("A2").unwrap())
+                .is_err()
+        );
+        assert!(sheet.delete_name("rate"));
+        assert_eq!(value(&sheet, "C1"), CalcValue::Err);
+    }
+
+    #[test]
+    fn data_fill_includes_decimal_stop_and_keeps_cells_afterward() {
+        let mut sheet = Sheet::default();
+        put(&mut sheet, "A5", "99");
+        let range = CellRange::parse("A1..A5").unwrap();
+        sheet.fill(range, 0.0, 0.1, 0.3);
+        assert_eq!(value(&sheet, "A4"), CalcValue::Number(0.3));
+        assert_eq!(value(&sheet, "A5"), CalcValue::Number(99.0));
+        sheet.fill(range, 0.3, -0.1, 0.0);
+        assert_eq!(value(&sheet, "A4"), CalcValue::Number(0.0));
+        assert_eq!(value(&sheet, "A5"), CalcValue::Number(99.0));
     }
 
     #[test]

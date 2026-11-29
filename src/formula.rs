@@ -4,7 +4,10 @@ use std::collections::{BTreeMap, HashMap, HashSet, btree_map};
 use std::fmt;
 use std::ops::{Range, RangeInclusive};
 
-use crate::sheet::{Address, Cell, CellContent};
+use crate::sheet::{Address, Cell, CellContent, Names, range_name};
+
+use crate::sheet::CellRange as SheetRange;
+pub(crate) use wk1_rpn::NamedReferences;
 
 #[path = "wk1_rpn.rs"]
 mod wk1_rpn;
@@ -116,6 +119,7 @@ impl Reference {
 pub(crate) struct Formula {
     root: Expr,
     references: Vec<(Range<usize>, Reference)>,
+    uses_names: bool,
 }
 
 impl Formula {
@@ -125,6 +129,7 @@ impl Formula {
             source,
             tokens: tokens.into_iter().peekable(),
             references: Vec::new(),
+            uses_names: false,
         };
         let root = parser.expression(0)?;
         if parser.peek().is_some() {
@@ -133,7 +138,17 @@ impl Formula {
         Ok(Self {
             root,
             references: parser.references,
+            uses_names: parser.uses_names,
         })
+    }
+
+    pub(crate) fn uses_names(&self) -> bool {
+        self.uses_names
+    }
+
+    pub(crate) fn evaluate(&self, cells: &BTreeMap<Address, Cell>, names: &Names) -> CalcValue {
+        Calculator::new(cells, &BTreeMap::new(), names, HashMap::new())
+            .run(Task::Evaluate(&self.root))
     }
 
     pub(crate) fn copy_source(&self, source: &str, from: Address, to: Address) -> String {
@@ -155,6 +170,7 @@ impl Formula {
 enum Expr {
     Value(CalcValue),
     Reference(Option<Reference>),
+    Name(String),
     Group(Box<Expr>),
     Unary(Unary, Box<Expr>),
     Binary(Binary, Box<Expr>, Box<Expr>),
@@ -598,10 +614,10 @@ fn tokenize(source: &str) -> Result<Vec<(Kind, Range<usize>)>, ParseError> {
                 }
                 Kind::Number
             }
-            b'A'..=b'Z' | b'a'..=b'z' | b'$' => {
+            b'A'..=b'Z' | b'a'..=b'z' | b'_' | b'$' => {
                 while bytes
                     .get(offset)
-                    .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'$')
+                    .is_some_and(|b| b.is_ascii_alphanumeric() || matches!(*b, b'$' | b'_'))
                 {
                     offset += 1;
                 }
@@ -677,6 +693,7 @@ struct Parser<'a> {
     source: &'a str,
     tokens: std::iter::Peekable<std::vec::IntoIter<(Kind, Range<usize>)>>,
     references: Vec<(Range<usize>, Reference)>,
+    uses_names: bool,
 }
 
 impl Parser<'_> {
@@ -705,7 +722,16 @@ impl Parser<'_> {
                     .unwrap()
                     .replace("\"\"", "\""),
             )),
-            Kind::Reference => Expr::Reference(Some(self.reference(span)?)),
+            Kind::Reference => {
+                let text = &self.source[span.clone()];
+                if let Some(reference) = Reference::parse(text) {
+                    self.references.push((span, reference));
+                    Expr::Reference(Some(reference))
+                } else {
+                    self.uses_names = true;
+                    Expr::Name(range_name(text).ok_or(ParseError)?)
+                }
+            }
             Kind::InvalidRef => Expr::Reference(None),
             Kind::Operator(Binary::Add) => {
                 Expr::Unary(Unary::Plus, Box::new(self.expression(SIGN_PRECEDENCE)?))
@@ -867,20 +893,13 @@ impl Operand {
 pub(crate) fn recalculate(
     cells: &BTreeMap<Address, Cell>,
     formulas: &BTreeMap<Address, Formula>,
+    names: &Names,
     cached: HashMap<Address, CalcValue>,
 ) -> (HashMap<Address, CalcValue>, bool) {
-    let mut calculator = Calculator {
-        cells,
-        formulas,
-        cached,
-        active: HashSet::new(),
-        circular: false,
-        tasks: Vec::new(),
-        values: Vec::new(),
-    };
+    let mut calculator = Calculator::new(cells, formulas, names, cached);
     for &address in formulas.keys() {
         if !calculator.cached.contains_key(&address) {
-            calculator.calculate(address);
+            calculator.run(Task::Visit(address));
         }
     }
     (calculator.cached, calculator.circular)
@@ -889,6 +908,7 @@ pub(crate) fn recalculate(
 struct Calculator<'a> {
     cells: &'a BTreeMap<Address, Cell>,
     formulas: &'a BTreeMap<Address, Formula>,
+    names: &'a Names,
     cached: HashMap<Address, CalcValue>,
     active: HashSet<Address>,
     circular: bool,
@@ -897,8 +917,26 @@ struct Calculator<'a> {
 }
 
 impl<'a> Calculator<'a> {
-    fn calculate(&mut self, address: Address) {
-        self.tasks.push(Task::Visit(address));
+    fn new(
+        cells: &'a BTreeMap<Address, Cell>,
+        formulas: &'a BTreeMap<Address, Formula>,
+        names: &'a Names,
+        cached: HashMap<Address, CalcValue>,
+    ) -> Self {
+        Self {
+            cells,
+            formulas,
+            names,
+            cached,
+            active: HashSet::new(),
+            circular: false,
+            tasks: Vec::new(),
+            values: Vec::new(),
+        }
+    }
+
+    fn run(&mut self, first: Task<'a>) -> CalcValue {
+        self.tasks.push(first);
         while let Some(task) = self.tasks.pop() {
             let value = match task {
                 Task::Visit(address) => {
@@ -944,7 +982,7 @@ impl<'a> Calculator<'a> {
             };
             self.values.push(Operand::Value(value));
         }
-        self.values.clear();
+        self.pop_value()
     }
 
     fn pop_value(&mut self) -> CalcValue {
@@ -985,6 +1023,10 @@ impl<'a> Calculator<'a> {
             Expr::Value(value) => self.values.push(Operand::Value(value.clone())),
             Expr::Reference(Some(reference)) => self.tasks.push(Task::Visit(reference.address)),
             Expr::Reference(None) => self.values.push(Operand::Value(CalcValue::Err)),
+            Expr::Name(name) => match self.names.get(name).map(|range| range.endpoints()) {
+                Some((first, last)) if first == last => self.tasks.push(Task::Visit(first)),
+                _ => self.values.push(Operand::Value(CalcValue::Err)),
+            },
             Expr::Group(expr) => self.tasks.push(Task::Evaluate(expr)),
             Expr::Unary(op, expr) => {
                 self.tasks.push(Task::Unary(*op));
@@ -1016,7 +1058,7 @@ impl<'a> Calculator<'a> {
 
     // One continuation per aggregate keeps evaluation bounded even for overlapping ranges.
     fn advance_aggregate(&mut self, mut aggregate: Box<AggregateTask<'a>>) {
-        let Some(task) = aggregate.next(self.cells) else {
+        let Some(task) = aggregate.next(self.cells, self.names) else {
             self.values.push(Operand::Value(aggregate.values.result()));
             return;
         };
@@ -1032,7 +1074,7 @@ struct AggregateTask<'a> {
 }
 
 impl<'a> AggregateTask<'a> {
-    fn next(&mut self, cells: &'a BTreeMap<Address, Cell>) -> Option<Task<'a>> {
+    fn next(&mut self, cells: &'a BTreeMap<Address, Cell>, names: &Names) -> Option<Task<'a>> {
         loop {
             if let Some(range) = &mut self.range
                 && let Some(address) = range.next()
@@ -1044,29 +1086,43 @@ impl<'a> AggregateTask<'a> {
                 return Some(Task::Visit(address));
             }
             self.range = None;
-            match self.args.next()? {
-                Argument::Scalar(expr)
-                    if matches!(self.values.function, Aggregate::Count)
-                        && matches!(expr.ungrouped(), Expr::Reference(Some(_))) =>
-                {
-                    // A single address is an argument even when its cell is blank.
-                    self.values.count += 1;
+            let count = self.values.function == Aggregate::Count;
+            let range = match self.args.next()? {
+                Argument::Scalar(expr) => match expr.ungrouped() {
+                    Expr::Reference(Some(_)) if count => {
+                        // A single address is an argument even when its cell is blank.
+                        self.values.count += 1;
+                        continue;
+                    }
+                    Expr::Name(name) => {
+                        let Some(&range) = names.get(name) else {
+                            self.values.add(CalcValue::Err);
+                            continue;
+                        };
+                        let (first, last) = range.endpoints();
+                        if first == last {
+                            if count {
+                                self.values.count += 1;
+                                continue;
+                            }
+                            return Some(Task::Visit(first));
+                        }
+                        range
+                    }
+                    _ => return Some(Task::Evaluate(expr)),
+                },
+                Argument::InvalidRange => {
+                    self.values.add(CalcValue::Err);
+                    continue;
                 }
-                Argument::Scalar(expr) => return Some(Task::Evaluate(expr)),
-                Argument::InvalidRange => self.values.add(CalcValue::Err),
-                Argument::Cells(first, last) => {
-                    let (first, last) = (first.address, last.address);
-                    let left = first.col().min(last.col());
-                    let right = first.col().max(last.col());
-                    let start = Address::new(left, first.row().min(last.row())).unwrap();
-                    let end = Address::new(right, first.row().max(last.row())).unwrap();
-                    self.range = Some(CellRange {
-                        columns: left..=right,
-                        cells: cells.range(start..=end),
-                        include_labels: matches!(self.values.function, Aggregate::Count),
-                    });
-                }
-            }
+                Argument::Cells(first, last) => SheetRange::new(first.address, last.address),
+            };
+            let (first, last) = range.endpoints();
+            self.range = Some(CellRange {
+                columns: first.col()..=last.col(),
+                cells: cells.range(first..=last),
+                include_labels: count,
+            });
         }
     }
 }

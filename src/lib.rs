@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 pub mod formula;
 mod print;
+mod query;
 pub mod sheet;
 pub mod tui;
 pub mod wk1;

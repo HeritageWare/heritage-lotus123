@@ -7,15 +7,16 @@ use std::fs::File;
 use std::io::{Read, Write};
 use std::path::Path;
 
-use heritage_dos_console::{CodePage, encode_char};
+use heritage_dos_console::{CodePage, decode_byte, encode_char};
 
 use crate::formula::{CalcValue, ParseError};
-use crate::sheet::{Address, DEFAULT_WIDTH, Sheet};
+use crate::sheet::{Address, CellRange, DEFAULT_WIDTH, NAME_BYTES, Names, Sheet, range_name};
 
 const BOF: u16 = 0x0000;
 const EOF: u16 = 0x0001;
 const DIMENSIONS: u16 = 0x0006;
 const COLW1: u16 = 0x0008;
+const NAME: u16 = 0x000B;
 const BLANK: u16 = 0x000C;
 const INTEGER: u16 = 0x000D;
 const NUMBER: u16 = 0x000E;
@@ -145,6 +146,7 @@ pub struct Worksheet<'a> {
     skipped: usize,
     cells: Vec<Cell<'a>>,
     formula_strings: BTreeMap<usize, &'a [u8]>,
+    pub(crate) names: Names,
     pub(crate) widths: BTreeMap<u16, u8>,
     pub(crate) blank_formats: BTreeMap<Address, u8>,
 }
@@ -168,6 +170,7 @@ impl<'a> Worksheet<'a> {
             skipped: 0,
             cells: Vec::new(),
             formula_strings: BTreeMap::new(),
+            names: Names::new(),
             widths: BTreeMap::new(),
             blank_formats: BTreeMap::new(),
         };
@@ -215,6 +218,11 @@ impl<'a> Worksheet<'a> {
                                 sheet.widths.insert(col, *width);
                             }
                         }
+                        (NAME, _) => {
+                            if let Some((name, range)) = named_range(payload) {
+                                sheet.names.insert(name, range);
+                            }
+                        }
                         (BLANK, [format, col_lo, col_hi, row_lo, row_hi]) => {
                             if let Some(address) = Address::new(
                                 u16::from_le_bytes([*col_lo, *col_hi]),
@@ -251,6 +259,21 @@ impl<'a> Worksheet<'a> {
     pub fn formula_text(&self, cell_index: usize) -> Option<&'a [u8]> {
         self.formula_strings.get(&cell_index).copied()
     }
+}
+
+fn named_range(payload: &[u8]) -> Option<(String, CellRange)> {
+    let (name, coordinates) = payload.split_first_chunk::<NAME_BYTES>()?;
+    let &[cl, ch, rl, rh, el, eh, bl, bh] = coordinates else {
+        return None;
+    };
+    let first = Address::new(u16::from_le_bytes([cl, ch]), u16::from_le_bytes([rl, rh]))?;
+    let last = Address::new(u16::from_le_bytes([el, eh]), u16::from_le_bytes([bl, bh]))?;
+    let text: String = name
+        .iter()
+        .take_while(|&&byte| byte != 0)
+        .map(|&byte| decode_byte(CodePage::Cp437, byte))
+        .collect();
+    Some((range_name(&text)?, CellRange::new(first, last)))
 }
 
 fn invalid(offset: usize, reason: &'static str) -> Error {
@@ -375,6 +398,20 @@ fn encode(sheet: &Sheet) -> Result<Vec<u8>, Box<dyn StdError>> {
             output.record(COLW1, &[lo, hi, width])?;
         }
     }
+    for (name, range) in &sheet.names {
+        let (first, last) = range.endpoints();
+        let mut payload = [0; NAME_BYTES + 8];
+        payload[..name.len()].copy_from_slice(name.as_bytes());
+        for (field, value) in payload[NAME_BYTES..]
+            .as_chunks_mut::<2>()
+            .0
+            .iter_mut()
+            .zip([first.col(), first.row(), last.col(), last.row()])
+        {
+            *field = value.to_le_bytes();
+        }
+        output.record(NAME, &payload)?;
+    }
     for (address, cell) in sheet.cells() {
         let meta = sheet.metadata(address);
         let format = meta.and_then(|meta| meta.format).unwrap_or_else(|| {
@@ -411,7 +448,7 @@ fn encode(sheet: &Sheet) -> Result<Vec<u8>, Box<dyn StdError>> {
                     encoded = sheet
                         .formula(address)
                         .ok_or(ParseError)
-                        .and_then(|formula| formula.to_wk1(address))
+                        .and_then(|formula| formula.to_wk1(address, &sheet.names))
                         .map_err(|_| format!("Cannot encode the formula in {address}"))?;
                     &encoded
                 };
@@ -463,5 +500,61 @@ impl Encoder {
         self.bytes.extend(payload);
         self.records += 1;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wk1_name_records_keep_the_last_valid_definition_and_remain_skipped_in_inspection() {
+        let mut input = Encoder::default();
+        input.record(BOF, &VERSION.to_le_bytes()).unwrap();
+        input.record(NAME, b"Short").unwrap();
+        let mut payload = [0; NAME_BYTES + 8];
+        payload[..5].copy_from_slice(b"SALES");
+        input.record(NAME, &payload).unwrap();
+        payload[NAME_BYTES + 6] = 2;
+        input.record(NAME, &payload).unwrap();
+        payload[NAME_BYTES + 7] = 0x20;
+        input.record(NAME, &payload).unwrap();
+        input.record(EOF, &[]).unwrap();
+
+        let parsed = Worksheet::parse(&input.bytes).unwrap();
+        assert_eq!(parsed.record_count(), 6);
+        assert_eq!(parsed.skipped_count(), 4);
+        assert!(parsed.cells().is_empty());
+        let sheet = Sheet::from_wk1(&parsed);
+        assert_eq!(sheet.named_range("sales"), CellRange::parse("A1..A3"));
+        assert_eq!(sheet.names.len(), 1);
+    }
+
+    #[test]
+    fn wk1_names_restore_only_unambiguous_absolute_references() {
+        let mut sheet = Sheet::default();
+        let a1 = Address::parse("A1").unwrap();
+        let b1 = Address::parse("B1").unwrap();
+        let c1 = Address::parse("C1").unwrap();
+        let d1 = Address::parse("D1").unwrap();
+        sheet.enter(a1, "4").unwrap();
+        sheet.define_name("FIRST", CellRange::new(a1, a1)).unwrap();
+        sheet.enter(b1, "+A1").unwrap();
+        sheet.enter(c1, "@COUNT($A$1..$A$1)").unwrap();
+        sheet.enter(d1, "+FIRST").unwrap();
+        let round_trip = |sheet: &Sheet| {
+            let bytes = encode(sheet).unwrap();
+            Sheet::from_wk1(&Worksheet::parse(&bytes).unwrap())
+        };
+        let reopened = round_trip(&sheet);
+        let source =
+            |sheet: &Sheet, cell| sheet.cell(cell).unwrap().content.as_ref().unwrap().raw();
+        assert_eq!(source(&reopened, b1), "+A1");
+        assert_eq!(source(&reopened, c1), "@COUNT($A$1..$A$1)");
+        assert_eq!(source(&reopened, d1), "+FIRST");
+
+        sheet.define_name("ALIAS", CellRange::new(a1, a1)).unwrap();
+        let reopened = round_trip(&sheet);
+        assert_eq!(source(&reopened, d1), "+$A$1");
     }
 }

@@ -9,11 +9,16 @@ use heritage_dos_console::{
     Attr, COLS, CodePage, Color, ConsoleBackend, KeyCode, KeyEvent, ROWS, ScreenBuffer,
 };
 
+use crate::formula::CalcValue;
 use crate::print::{Margin, PrintFile, PrintSettings};
+use crate::query::Query;
 use crate::sheet::{
     Address, COLUMNS, CellContent, CellRange, Format, MAX_DECIMALS, MAX_WIDTH, ROWS as SHEET_ROWS,
-    Sheet,
+    Sheet, range_name,
 };
+
+mod worksheet_macro;
+use worksheet_macro::MacroRun;
 
 const HEADING: usize = 3;
 const FIRST_ROW: usize = HEADING + 1;
@@ -44,6 +49,8 @@ pub struct Session {
     notice: String,
     error: Option<String>,
     sort: SortSettings,
+    query: Query,
+    macro_run: Option<MacroRun>,
     print: PrintSettings,
     print_file: Option<PrintFile>,
     done: bool,
@@ -65,6 +72,8 @@ impl Session {
             notice: String::new(),
             error: None,
             sort: SortSettings::default(),
+            query: Query::default(),
+            macro_run: None,
             print: PrintSettings::default(),
             print_file: None,
             done: false,
@@ -90,12 +99,22 @@ impl Session {
             self.done = true;
             return;
         }
-        if key.modifiers.ctrl || key.modifiers.alt {
+        if key.modifiers.ctrl {
             return;
         }
         if self.error.is_some() {
             if matches!(key.code, KeyCode::Esc | KeyCode::Enter) {
                 self.error = None;
+            }
+            return;
+        }
+        if key.modifiers.alt {
+            if matches!(self.mode, Mode::Ready)
+                && let KeyCode::Char(ch) = key.code
+                && ch.is_ascii_alphabetic()
+            {
+                self.notice.clear();
+                self.start_macro(ch);
             }
             return;
         }
@@ -113,6 +132,7 @@ impl Session {
             Mode::Menu => self.menu_key(key.code),
             Mode::Input(entry) => self.input_key(entry, key.code),
             Mode::Files(files) => self.files_key(files, key.code),
+            Mode::QueryFind(results) => self.query_find_key(results, key.code),
         }
     }
 
@@ -162,7 +182,7 @@ impl Session {
                 self.mode =
                     Mode::Input(Entry::new(Prompt::Cell(EntryMode::Value), &ch.to_string()));
             }
-            Char(ch) if ch.is_alphabetic() || matches!(ch, '\'' | '"' | '^') => {
+            Char(ch) if ch.is_alphabetic() || matches!(ch, '\'' | '"' | '^' | '<' | '>' | '=') => {
                 self.range_anchor = None;
                 self.mode =
                     Mode::Input(Entry::new(Prompt::Cell(EntryMode::Label), &ch.to_string()));
@@ -306,6 +326,7 @@ impl Session {
                 self.sheet.erase_all();
                 self.file = None;
                 self.sort = SortSettings::default();
+                self.query = Query::default();
                 self.print = PrintSettings::default();
                 self.navigate(KeyCode::Home);
                 self.finish_change();
@@ -339,6 +360,26 @@ impl Session {
             }
             Action::SortGo => match self.sort_rows() {
                 Ok(()) => self.finish_change(),
+                Err(error) => self.error = Some(error),
+            },
+            Action::NameReset => {
+                self.sheet.reset_names();
+                self.finish_change();
+            }
+            Action::QueryReset => {
+                self.query = Query::default();
+                self.notice = "Query settings reset".to_owned();
+            }
+            Action::QueryExtract => match self.query.extract(&mut self.sheet) {
+                Ok(count) => {
+                    self.modified = true;
+                    self.notice = format!("Extracted {count} records");
+                }
+                Err(error) => self.error = Some(error),
+            },
+            Action::QueryFind => match self.query.matches(&self.sheet) {
+                Ok(records) if records.is_empty() => self.notice = "No matching records".to_owned(),
+                Ok(records) => self.show_query_result(FindResults { records, index: 0 }),
                 Err(error) => self.error = Some(error),
             },
             Action::PrintPrinter => {
@@ -414,14 +455,20 @@ impl Session {
                 .range
                 .or_else(|| self.range_anchor.map(|_| self.active_range()))
                 .map_or_else(String::new, |range| range.to_string()),
+            Prompt::NameLabels { .. } => self.active_range().to_string(),
+            Prompt::FillRange => self
+                .range_anchor
+                .map_or_else(String::new, |_| self.active_range().to_string()),
+            Prompt::QueryRange(kind) => kind
+                .get(&mut self.query)
+                .or_else(|| self.range_anchor.map(|_| self.active_range()))
+                .map_or_else(String::new, |range| range.to_string()),
             Prompt::PrintHeader => self.print.format.header.clone(),
             Prompt::PrintFooter => self.print.format.footer.clone(),
             Prompt::PrintMargin(margin) => margin.get(&self.print.format).to_string(),
             _ => String::new(),
         };
-        let mut entry = Entry::new(prompt, &text);
-        entry.replace_on_type = !text.is_empty();
-        self.mode = Mode::Input(entry);
+        self.mode = Mode::Input(Entry::prefilled(prompt, &text));
     }
 
     fn finish_change(&mut self) {
@@ -469,6 +516,9 @@ impl Session {
             (self.address, self.left, self.top) = point.origin;
         }
         if code == Esc {
+            if matches!(entry.prompt, Prompt::MacroInput { .. }) {
+                self.macro_run = None;
+            }
             if !self.menus.is_empty() {
                 self.mode = Mode::Menu;
             }
@@ -482,6 +532,11 @@ impl Session {
                     self.close_menu();
                     if arrow {
                         self.navigate(code);
+                    }
+                    if matches!(entry.prompt, Prompt::MacroInput { .. })
+                        && let Some(run) = self.macro_run.take()
+                    {
+                        self.run_macro(run);
                     }
                     return;
                 }
@@ -519,6 +574,85 @@ impl Session {
                     }
                     self.modified = true;
                 }
+            }
+            Prompt::MacroInput {
+                target, numeric, ..
+            } => {
+                let value = if numeric {
+                    CalcValue::Number(parse_finite(&text)?)
+                } else {
+                    CalcValue::Text(text)
+                };
+                self.sheet
+                    .assign(target, value)
+                    .map_err(|error| error.to_string())?;
+                self.modified = true;
+            }
+            Prompt::NameCreate => {
+                let name =
+                    range_name(&text).ok_or("Enter a valid range name (up to 16 characters)")?;
+                let mut next =
+                    Entry::prefilled(Prompt::NameRange, &self.active_range().to_string());
+                next.detail = name;
+                return Ok(Mode::Input(next));
+            }
+            Prompt::NameRange => {
+                let range = self.resolve_range(&text)?;
+                self.sheet
+                    .define_name(&entry.detail, range)
+                    .map_err(|error| error.to_string())?;
+                self.modified = true;
+                self.range_anchor = None;
+            }
+            Prompt::NameDelete => {
+                if !self.sheet.delete_name(&text) {
+                    return Err("Unknown range name".to_owned());
+                }
+                self.modified = true;
+            }
+            Prompt::NameLabels { dx, dy } => {
+                let range = self.resolve_range(&text)?;
+                let count = self.sheet.name_from_labels(range, dx, dy);
+                self.modified |= count != 0;
+                self.range_anchor = None;
+                self.notice = format!("Defined {count} names");
+            }
+            Prompt::FillRange => {
+                let range = self.resolve_range(&text)?;
+                return Ok(Mode::Input(Entry::prefilled(Prompt::FillStart(range), "0")));
+            }
+            Prompt::FillStart(range) => {
+                let start = parse_finite(&text)?;
+                return Ok(Mode::Input(Entry::prefilled(
+                    Prompt::FillStep(range, start),
+                    "1",
+                )));
+            }
+            Prompt::FillStep(range, start) => {
+                let step = parse_finite(&text)?;
+                if step == 0.0 {
+                    return Err("Step must be nonzero".to_owned());
+                }
+                return Ok(Mode::Input(Entry::prefilled(
+                    Prompt::FillStop(range, start, step),
+                    "8191",
+                )));
+            }
+            Prompt::FillStop(range, start, step) => {
+                let stop = parse_finite(&text)?;
+                self.sheet.fill(range, start, step, stop);
+                self.modified = true;
+                self.range_anchor = None;
+                self.notice = "Filled".to_owned();
+            }
+            Prompt::QueryRange(kind) => {
+                let range = self.resolve_range(&text)?;
+                let (first, last) = range.endpoints();
+                if matches!(kind, QueryRange::Output) && first.row() != last.row() {
+                    return Err("Output must be a single header row".to_owned());
+                }
+                *kind.get(&mut self.query) = Some(range);
+                return Ok(Mode::Menu);
             }
             Prompt::Width { global } => {
                 let width = text
@@ -693,6 +827,32 @@ impl Session {
         Ok(())
     }
 
+    fn resolve_range(&self, text: &str) -> Result<CellRange, String> {
+        self.sheet
+            .resolve_range(text)
+            .ok_or_else(|| "Enter a cell, range, or defined name".to_owned())
+    }
+
+    fn query_find_key(&mut self, mut results: FindResults, key: KeyCode) {
+        match key {
+            KeyCode::Esc | KeyCode::Enter => {
+                self.mode = Mode::Menu;
+                return;
+            }
+            KeyCode::Up => results.index = results.index.saturating_sub(1),
+            KeyCode::Down => results.index = (results.index + 1).min(results.records.len() - 1),
+            _ => {}
+        }
+        self.show_query_result(results);
+    }
+
+    fn show_query_result(&mut self, results: FindResults) {
+        self.range_anchor = None;
+        self.select(results.records[results.index]);
+        self.notice = format!("Match {} of {}", results.index + 1, results.records.len());
+        self.mode = Mode::QueryFind(results);
+    }
+
     fn files_key(&mut self, mut files: FilePicker, code: KeyCode) {
         use KeyCode::*;
 
@@ -710,6 +870,7 @@ impl Session {
                             self.modified = false;
                             self.range_anchor = None;
                             self.sort = SortSettings::default();
+                            self.query = Query::default();
                             self.print = PrintSettings::default();
                             self.navigate(Home);
                             self.close_menu();
@@ -769,6 +930,7 @@ impl Session {
                 Mode::Input(entry) if entry.point.is_some() => "POINT",
                 Mode::Input(entry) => entry.prompt.mode(),
                 Mode::Files(_) => "FILES",
+                Mode::QueryFind(_) => "FIND",
             }
         };
         let cell = self.sheet.cell(self.address);
@@ -823,6 +985,14 @@ impl Session {
                     "WK1 worksheets in the current directory. Esc returns to File."
                 };
                 screen.write_str(2, 0, help, TEXT);
+            }
+            Mode::QueryFind(_) => {
+                screen.write_str(
+                    2,
+                    0,
+                    "Up and Down find records. Enter or Esc returns to Query.",
+                    TEXT,
+                );
             }
             _ => {}
         }
@@ -919,6 +1089,36 @@ fn parse_range(text: &str) -> Result<CellRange, String> {
     CellRange::parse(text).ok_or_else(|| "Enter a cell or range such as A1..C4".to_owned())
 }
 
+fn parse_finite(text: &str) -> Result<f64, String> {
+    text.trim()
+        .parse::<f64>()
+        .ok()
+        .filter(|n| n.is_finite())
+        .ok_or_else(|| "Enter a finite number".to_owned())
+}
+
+struct FindResults {
+    records: Vec<Address>,
+    index: usize,
+}
+
+#[derive(Clone, Copy)]
+enum QueryRange {
+    Input,
+    Criterion,
+    Output,
+}
+
+impl QueryRange {
+    fn get(self, query: &mut Query) -> &mut Option<CellRange> {
+        match self {
+            Self::Input => &mut query.input,
+            Self::Criterion => &mut query.criterion,
+            Self::Output => &mut query.output,
+        }
+    }
+}
+
 #[derive(Default)]
 struct SortSettings {
     range: Option<CellRange>,
@@ -933,6 +1133,7 @@ enum Mode {
     Menu,
     Input(Entry),
     Files(FilePicker),
+    QueryFind(FindResults),
 }
 
 #[derive(Clone, Copy)]
@@ -958,6 +1159,16 @@ enum Prompt {
     PrintMargin(Margin),
     SortRange,
     SortKey,
+    NameCreate,
+    NameRange,
+    NameDelete,
+    NameLabels { dx: i16, dy: i16 },
+    FillRange,
+    FillStart(CellRange),
+    FillStep(CellRange, f64),
+    FillStop(CellRange, f64, f64),
+    QueryRange(QueryRange),
+    MacroInput { target: Address, numeric: bool },
 }
 
 impl Prompt {
@@ -968,7 +1179,7 @@ impl Prompt {
     fn mode(self) -> &'static str {
         match self {
             Self::Cell(EntryMode::Edit { .. }) => "EDIT",
-            Self::Cell(EntryMode::Label) => "LABEL",
+            Self::Cell(EntryMode::Label) | Self::MacroInput { numeric: false, .. } => "LABEL",
             _ => "VALUE",
         }
     }
@@ -982,6 +1193,22 @@ impl Prompt {
                 "Edit cell contents. Enter accepts, Esc cancels."
             }
             Self::Cell(_) => "Enter or an arrow key accepts, Esc cancels.",
+            Self::MacroInput { .. } => "Enter a response, or press Esc to stop the macro.",
+            Self::NameCreate => "Enter a range name or macro name such as SALES or \\A.",
+            Self::NameRange => "Enter the cell or range for the name.",
+            Self::NameDelete => "Enter the range name to delete.",
+            Self::NameLabels { .. } => "Enter the cell or range containing the labels.",
+            Self::FillRange => "Fill range. Enter a rectangle such as A1..C4.",
+            Self::FillStart(_) => "Start. Enter the first number.",
+            Self::FillStep(..) => "Step. Enter the increment between numbers.",
+            Self::FillStop(..) => "Stop. Enter the inclusive limit.",
+            Self::QueryRange(QueryRange::Input) => {
+                "Enter the database range, including field headers."
+            }
+            Self::QueryRange(QueryRange::Criterion) => {
+                "Enter the criteria range, including field headers."
+            }
+            Self::QueryRange(QueryRange::Output) => "Enter the output header row range.",
             Self::Width { global: false } => {
                 "Set column width (1 to 75). Enter accepts, Esc cancels."
             }
@@ -1042,6 +1269,8 @@ impl DecimalFormat {
 
 struct Entry {
     prompt: Prompt,
+    // The name being defined, or the question displayed by a macro input command.
+    detail: String,
     text: Vec<char>,
     cursor: usize,
     replace_on_type: bool,
@@ -1062,12 +1291,19 @@ impl Entry {
         let cursor = text.len();
         Self {
             prompt,
+            detail: String::new(),
             text,
             cursor,
             replace_on_type: false,
             changed: false,
             point: None,
         }
+    }
+
+    fn prefilled(prompt: Prompt, text: &str) -> Self {
+        let mut entry = Self::new(prompt, text);
+        entry.replace_on_type = !text.is_empty();
+        entry
     }
 
     fn expects_point(&self) -> bool {
@@ -1127,6 +1363,8 @@ impl Entry {
         screen.write_str(1, 0, &text, TEXT);
         let help = if self.point.is_some() {
             "Use arrows to point, period to anchor a range, or Enter to accept."
+        } else if matches!(self.prompt, Prompt::MacroInput { .. }) && !self.detail.is_empty() {
+            &self.detail
         } else {
             self.prompt.help()
         };
@@ -1208,6 +1446,10 @@ enum Action {
     SortReset,
     SortDirection(bool),
     SortGo,
+    NameReset,
+    QueryReset,
+    QueryExtract,
+    QueryFind,
     PrintPrinter,
     PrintUnavailable,
     PrintConfirm(bool),
@@ -1395,6 +1637,51 @@ static RANGE: &[MenuItem] = &[
             ),
         ]),
     ),
+    MenuItem::new(
+        "Name",
+        "Create  Delete  Reset  Labels",
+        Action::Submenu(RANGE_NAME),
+    ),
+];
+
+const RANGE_NAME: &[MenuItem] = &[
+    MenuItem::new(
+        "Create",
+        "Define a name for a cell or range.",
+        Action::Prompt(Prompt::NameCreate),
+    ),
+    MenuItem::new(
+        "Delete",
+        "Delete a range name.",
+        Action::Prompt(Prompt::NameDelete),
+    ),
+    MenuItem::new("Reset", "Delete every range name.", Action::NameReset),
+    MenuItem::new(
+        "Labels",
+        "Name adjacent cells from labels.",
+        Action::Submenu(&[
+            MenuItem::new(
+                "Right",
+                "Name the cells to the right.",
+                Action::Prompt(Prompt::NameLabels { dx: 1, dy: 0 }),
+            ),
+            MenuItem::new(
+                "Down",
+                "Name the cells below.",
+                Action::Prompt(Prompt::NameLabels { dx: 0, dy: 1 }),
+            ),
+            MenuItem::new(
+                "Left",
+                "Name the cells to the left.",
+                Action::Prompt(Prompt::NameLabels { dx: -1, dy: 0 }),
+            ),
+            MenuItem::new(
+                "Up",
+                "Name the cells above.",
+                Action::Prompt(Prompt::NameLabels { dx: 0, dy: -1 }),
+            ),
+        ]),
+    ),
 ];
 
 const FILE: &[MenuItem] = &[
@@ -1567,7 +1854,11 @@ const GRAPH: &[MenuItem] = &[
 ];
 
 const DATA: &[MenuItem] = &[
-    MenuItem::unavailable("Query"),
+    MenuItem::new(
+        "Query",
+        "Find or extract database records.",
+        Action::Submenu(QUERY),
+    ),
     MenuItem::new(
         "Sort",
         "Sort worksheet rows by a key column.",
@@ -1575,9 +1866,43 @@ const DATA: &[MenuItem] = &[
     ),
     MenuItem::unavailable("Table"),
     MenuItem::unavailable("Distribution"),
-    MenuItem::unavailable("Fill"),
+    MenuItem::new(
+        "Fill",
+        "Fill a range with a numeric sequence.",
+        Action::Prompt(Prompt::FillRange),
+    ),
     MenuItem::unavailable("Matrix"),
     MenuItem::unavailable("Parse"),
+];
+
+const QUERY: &[MenuItem] = &[
+    MenuItem::new(
+        "Input",
+        "Set the database table range.",
+        Action::Prompt(Prompt::QueryRange(QueryRange::Input)),
+    ),
+    MenuItem::new(
+        "Criterion",
+        "Set the criteria range.",
+        Action::Prompt(Prompt::QueryRange(QueryRange::Criterion)),
+    ),
+    MenuItem::new(
+        "Output",
+        "Set the output field headers.",
+        Action::Prompt(Prompt::QueryRange(QueryRange::Output)),
+    ),
+    MenuItem::new(
+        "Extract",
+        "Copy matching records to the output range.",
+        Action::QueryExtract,
+    ),
+    MenuItem::new(
+        "Find",
+        "Visit the records that match the criteria.",
+        Action::QueryFind,
+    ),
+    MenuItem::new("Reset", "Clear the query settings.", Action::QueryReset),
+    MenuItem::new("Quit", "Return to the worksheet.", Action::Cancel),
 ];
 
 const SORT: &[MenuItem] = &[

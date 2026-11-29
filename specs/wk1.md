@@ -7,6 +7,7 @@ The target is the DOS Lotus 1-2-3 Release 2.x WK1 layout with version word `0x04
 | BOF (`0x0000`) | Exactly two bytes containing the little-endian version word `0x0406`. |
 | DIMENSIONS (`0x0006`) | First column, first row, last column, last row as inclusive, zero-based little-endian 16-bit integers. An empty sheet uses `0xFFFF` in all four fields. |
 | COLW1 (`0x0008`) | Zero-based column as a little-endian 16-bit integer, followed by the width in characters as one byte. |
+| NAME (`0x000B`) | A 16-byte name field followed by first column, first row, last column, and last row as inclusive, zero-based little-endian 16-bit integers. |
 | BLANK (`0x000C`) | Format byte, column, and row. Saves formatting for a cell with no content. |
 | INTEGER (`0x000D`) | Format byte, zero-based column and row as little-endian 16-bit integers, and a signed little-endian 16-bit value. |
 | NUMBER (`0x000E`) | Format byte, column, row, and eight little-endian IEEE 754 binary64 bytes. The payload is exactly 13 bytes. |
@@ -22,6 +23,14 @@ The inspection commands list INTEGER, NUMBER, LABEL, and FORMULA records in phys
 The Stage 2E writer stores a text formula cache with sentinel bits `7FF0000000000000` and writes its STRING record immediately after the FORMULA record. The reader pairs only an immediately adjacent STRING at the same column and row with exactly one final zero byte. It counts the STRING as a companion record in the skipped-record total. The stored text is visible when the worksheet opens, and supported formulas recalculate on edits or F9. Public WK1 readers identify `0x0033` as the string record, and Gnumeric checks a nonnumeric binary64 pattern before reading it. The `0x0021` writer profile is covered by synthetic tests and has no Lotus DOS reference verification. [Gnumeric record identifiers](https://github.com/GNOME/gnumeric/blob/master/plugins/lotus-123/lotus-types.h) · [Gnumeric formula cache reader](https://github.com/GNOME/gnumeric/blob/master/plugins/lotus-123/lotus.c)
 
 Interactive import uses the last cell record at an address, CP437 text, and column widths and blank formats. Save writes the worksheet records in the table. Numeric formats include Fixed (`0x00`–`0x0F`), Currency (`0x20`–`0x2F`), Percent (`0x30`–`0x3F`), and General (`0x71`). New general-format labels use `0x75`. Save preserves unchanged format and label prefix bytes. Other metadata and later worksheet versions are outside this profile. [LibreOffice format and record comparison](https://github.com/LibreOffice/core/tree/master/sc/source/filter/lotus)
+
+## Named ranges
+
+The Stage 3E reader accepts the 24-byte NAME payload. It reads up to the first zero byte of the name field and normalizes accepted names to uppercase. The writer pads shorter names with zero bytes. Names use the ASCII identifier and macro forms documented for the editor. The last valid definition wins. Framed NAME records with an unsupported name, invalid length, or out-of-grid coordinates are ignored by the worksheet. Inspection continues to count NAME records among skipped records. [SheetJS WK1 record identifiers](https://github.com/SheetJS/sheetjs/blob/master/bits/41_lotus.js) · [LibreOffice NAME payload reader](https://github.com/LibreOffice/core/blob/master/sc/source/filter/lotus/op.cxx)
+
+Named operands use ordinary absolute RPN cell or range tokens. An absolute token recovers a symbolic name when exactly one definition matches its endpoints and the token shape agrees with that definition. WK1 carries the coordinates in the token instead of the original spelling, so explicit absolute references may reopen as names and two aliases for the same range reopen as coordinates. Relative and mixed references keep their coordinates. A name deleted before save becomes an error operand in the file. [LibreOffice WK1 formula reader](https://github.com/LibreOffice/core/blob/master/sc/source/filter/lotus/lotform.cxx)
+
+A worksheet macro persists as a NAME such as `\A` pointing at ordinary LABEL records. The workbook format has no Stage 3E record for an in-progress macro or for Query and Fill session settings. Interchange with the original DOS Release 2.3 application remains unverified. [Stage 3E replay coverage and limits](../TESTING.md#stage-3e-terminal-checks)
 
 ## Formula tokens
 

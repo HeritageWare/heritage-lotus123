@@ -22,7 +22,7 @@ The worksheet starts at A1. Enter `8` in A1 and press Down to confirm and select
 | Arrows, Home | Move one cell or return to A1 |
 | PgUp, PgDn, Tab, Shift+Tab | Go up or down 20 rows or move one screen horizontally |
 | Digit, `+`, `-`, `.`, `(`, `@` | Start a value or formula |
-| Letter, `'`, `"`, `^` | Start a label. Explicit prefixes align it left, right, or center respectively |
+| Letter, `<`, `>`, `=`, `'`, `"`, `^` | Start a label. Explicit prefixes align it left, right, or center respectively |
 | Enter, arrow key | Accept a new entry. An arrow also moves the selection |
 | Arrow after a formula operator, `(`, `,`, or `..` | Enter POINT and insert the highlighted cell address |
 | Period in POINT | Anchor the first endpoint of a formula range |
@@ -30,6 +30,7 @@ The worksheet starts at A1. Enter `8` in A1 and press Down to confirm and select
 | F2 | Edit the current cell. Left, Right, Home, End, Backspace, and Delete edit the buffer |
 | Esc | Cancel input or back up one menu level |
 | F9 | Recalculate the worksheet |
+| Alt+A through Alt+Z | Run the corresponding worksheet macro in READY mode |
 | Delete | Clear the active cell |
 | `/` | Open the ring menu. Use Left and Right with Enter, or type an item's first letter |
 | Ctrl+C | Exit the terminal session |
@@ -64,6 +65,27 @@ Options → Margins contains Left, Right, Top, Bottom, and Pg-Length. Left and R
 
 Go publishes the complete CP437 report with DOS line endings and reports the filename on the status line. The report uses worksheet widths, numeric formats, and label alignments, and paginates tall or wide ranges. Each column must fit between the left and right margins. Another Go in the same menu writes a new report to the selected filename.
 
+## Named ranges and worksheet macros
+
+Use `/Range Name Create` to enter a name and a cell or range. Names are case-insensitive and take up to 16 ASCII letters, digits, or underscores, starting with a letter or underscore. Cell-address spellings are reserved. Create updates an existing name. Delete removes one name, and Reset removes all names. With Labels, select Right, Down, Left, or Up and enter the range containing the labels. Each valid label names the cell one position in that direction. Labels outside the name syntax and neighbors outside the grid are skipped.
+
+Define `SALES` as `A1..A3` and enter `@SUM(SALES)` in B1. For a one-cell name such as `TAX_RATE`, enter `+TAX_RATE*A1`. Copying a formula keeps the named range fixed. Save and Retrieve carry the name definitions with the WK1 worksheet. [WK1 name and formula encoding](specs/wk1.md#named-ranges)
+
+To record a macro, type `'{HOME}{LET A1,7}{RIGHT}+A1*2~{CALC}{QUIT}` into C1 as a label. Create the name `\A` for C1 and press Alt+A in READY. The macro sets A1 to 7 and enters a formula in B1 that evaluates to 14. The same keystroke is `ALT+A` in a headless script.
+
+- The macro reads consecutive nonempty labels down the starting column. A blank, a non-label cell, or `{QUIT}` ends it. `{BRANCH target}` starts reading at another cell or at the top-left cell of a name.
+- Use `~` for Enter. Commands `{HOME}`, `{UP}`, `{DOWN}`, `{LEFT}`, `{RIGHT}`, `{PGUP}`, `{PGDN}`, `{EDIT}`, `{CALC}`, `{ESC}`, `{BS}`, and `{DEL}` act as keys. Literal text and slash menu sequences use the same input as the keyboard.
+- `{LET target, expr}` evaluates an expression and writes its value. `{IF cond}` continues within the current label for a nonzero numeric result and otherwise advances to the next row. Calculation errors stop the macro. `{BLANK range}` clears a cell or range.
+- `{GETNUMBER prompt, target}` and `{GETLABEL prompt, target}` wait for a response and continue after Enter. Esc cancels the macro at the prompt. LET and the input commands take one-cell targets. Each run has a 10,000-step limit across keystrokes, commands, and advances to the next row.
+
+## Data Fill and Data Query
+
+Choose `/Data Fill` and enter a cell range such as `A1..B3`. Press Enter at Start, Step, and Stop to use 0, 1, and 8191. The values are written left to right and then down, giving rows `0 1`, `2 3`, and `4 5`. Enter a negative step for a descending sequence. Filling stops at the range boundary or when the next value would exceed the inclusive limit in the step direction. Cells after the last generated value keep their contents.
+
+Choose `/Data Query` and set Input to the database rectangle with field headers in its first row. Set Criterion to another rectangle with input field names in its first row. Enter an exact match such as `East`, a number, or a comparison such as `>100` beneath the appropriate header. A row matches when all its populated criteria match, and any matching row qualifies the record. Blank criteria cells are ignored. A missing criterion range or one with no populated criteria selects all records.
+
+Set Output to a single row containing the field headers in the order you want to extract. Extract copies the values of matching records, in Input order, below the Output headers and clears previous cell contents and formatting in the Output columns below those headers. Use a separate area for Output to keep the Input and Criterion cells. Formulas depending on the results recalculate. Find selects the first matching record at the left edge of Input. Use Up and Down to step through the matches and Enter or Esc to return to Query. Reset clears the three range settings, and Quit returns to READY.
+
 ## Headless replay
 
 Use one key name, single character, or literal `TEXT:` entry per line. The same session renders a final 25-row snapshot with a cursor-state line.
@@ -85,11 +107,11 @@ cargo run --locked -- wk1 formulas fixtures/demo.wk1
 
 `inspect` reports the version and record counts. `cells` prints tab-separated rows with one-based coordinates, original format and label prefix bytes in hexadecimal, and stored values, including text, `ERR`, and `NA` formula caches. It doubles backslashes and escapes nonprintable or high text bytes as `\xNN`. `formulas` prints the original cache bits and token bytes. [WK1 profile](specs/wk1.md)
 
-## Stage 2E (B-P3) limits
+## Compatibility and limits
 
 Interactive import and save cover WK1 `0x0406`, CP437 text, the cell types and formats above, and column widths within the terminal grid. Supported RPN formulas open as editable Lotus text and recalculate when inputs change. Formulas with unsupported bytecode retain their stored cache and original tokens. This writer uses the Stage 2E string record and concatenation opcodes. Their interoperability with Lotus DOS remains unverified. [WK1 opcode evidence](specs/wk1.md)
 
-Print File supports one rectangular range per report, filenames directly in the working directory, and the `#`, `@`, and `|` fields. Printer control, report append, named or multiple print ranges, headers linked to cells, custom starting page numbers, and unformatted output remain outside this stage. Other WK1 metadata, later workbook formats, macros, WYSIWYG, and execution of `/Graph` and `/System` remain outside scope. Data commands are limited to Sort. Terminal workflows have implementation-only replay evidence. [Testing](TESTING.md) · [EPA PC TAP report, December 1991](https://archive.org/details/bitsavers_usepapctap14Lotus123forDOS2.3finalissue199112_1031153)
+Print File supports one rectangular range per report, filenames directly in the working directory, and the `#`, `@`, and `|` fields. Printer control, report append, named or multiple print ranges, headers linked to cells, custom starting page numbers, and unformatted output remain outside this stage. Other WK1 metadata, later workbook formats, WYSIWYG, and execution of `/Graph` and `/System` remain outside scope. Macro support covers the listed commands, with no automatic startup macros or nested macro calls. Query uses exact text and typed comparisons with literal operands, including criteria cells that return a number or text from a formula. General per-record criterion formulas and persistence of Query settings remain outside scope. Stage 3E terminal workflows have implementation-only replay evidence for the DOS Release 2.3 target. [Testing](TESTING.md) · [EPA PC TAP report, December 1991](https://archive.org/details/bitsavers_usepapctap14Lotus123forDOS2.3finalissue199112_1031153)
 
 This project is independent of the original vendors. Product names identify historical compatibility targets. [Foundation roadmap](https://github.com/heritageware/foundation/blob/main/ROADMAP.md) · [Compatibility policy](https://github.com/heritageware/foundation/blob/main/COMPATIBILITY.md)
 

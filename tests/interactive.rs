@@ -258,7 +258,7 @@ fn unsupported_commands_report_their_status_and_escape_backs_out() {
         assert!(lines[24].contains(&format!("{name} is unavailable in v0.1")));
     }
     let lines = workspace.run("TEXT:/rf\nESC", None);
-    assert_eq!(lines[1].trim_end(), "Erase  Format  Label");
+    assert_eq!(lines[1].trim_end(), "Erase  Format  Label  Name");
     assert_eq!(lines[2].trim_end(), "Fixed  General  Currency  Percent");
 }
 
@@ -751,4 +751,202 @@ fn print_file_clear_resets_range_and_format_independently() {
     let cleared = fs::read_to_string(workspace.0.join("cleared.prn")).unwrap();
     assert_eq!(cleared.lines().nth(2), Some(""));
     assert_eq!(cleared.lines().nth(5), Some("    Tea"));
+}
+
+#[test]
+fn range_names_and_named_formulas_survive_file_save_and_retrieve() {
+    let workspace = Workspace::new();
+    let lines = workspace.run(
+        concat!(
+            "TEXT:2\nDOWN\nTEXT:3\nDOWN\nTEXT:4\nENTER\nHOME\nRIGHT\n",
+            "TEXT:/rnc\nTEXT:sales\nENTER\nTEXT:A1..A3\nENTER\n",
+            "TEXT:@SUM(SaLeS)\nENTER\n",
+            "TEXT:/rnc\nTEXT:tax_rate\nENTER\nTEXT:A2\nENTER\n",
+            "DOWN\nTEXT:+TAX_RATE*A1\nENTER\n",
+            "TEXT:/fs\nTEXT:names\nENTER\n",
+            "TEXT:/fr\nENTER\nRIGHT\nF2",
+        ),
+        None,
+    );
+    assert_eq!(lines[1].trim_end(), "@SUM(SALES)");
+    assert_eq!(&lines[4][14..23], "        9");
+    assert_eq!(&lines[5][14..23], "        6");
+    let bytes = fs::read(workspace.0.join("names.wk1")).unwrap();
+    let record = b"\x0b\0\x18\0SALES\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\x02\0";
+    assert!(bytes.windows(record.len()).any(|window| window == record));
+
+    let lines = workspace.run(
+        concat!(
+            "TEXT:/rnc\nTEXT:SALES\nENTER\nTEXT:A2..A3\nENTER\n",
+            "TEXT:8\nENTER\n",
+            "TEXT:/rnd\nTEXT:TAX_RATE\nENTER"
+        ),
+        Some("names.wk1"),
+    );
+    assert_eq!(&lines[4][14..23], "        7");
+    assert_eq!(&lines[5][14..23], "      ERR");
+
+    let lines = workspace.run("TEXT:/rnr", Some("names.wk1"));
+    assert_eq!(&lines[4][14..23], "      ERR");
+}
+
+#[test]
+fn range_name_labels_uses_each_of_the_four_directions() {
+    let workspace = Workspace::new();
+    for (direction, name, target) in [
+        ("R", "SALES", "C2"),
+        ("D", "SALES", "B3"),
+        ("L", "SALES", "A2"),
+        ("U", "SALES", "B1"),
+    ] {
+        let lines = workspace.run(
+            &format!(
+                "DOWN\nRIGHT\nTEXT:{name}\nENTER\nTEXT:/rnl{direction}\nENTER\nTEXT:/fs\nTEXT:{direction}\nENTER"
+            ),
+            None,
+        );
+        assert!(lines[24].contains("Saved"));
+        let sheet = Sheet::load(&workspace.0.join(format!("{direction}.wk1"))).unwrap();
+        assert_eq!(
+            sheet.named_range(name),
+            heritage_lotus123::sheet::CellRange::parse(target)
+        );
+    }
+}
+
+#[test]
+fn worksheet_macro_dispatches_keys_and_branches_through_named_cells_after_retrieve() {
+    let workspace = Workspace::new();
+    let lines = workspace.run(
+        concat!(
+            "RIGHT\nRIGHT\n",
+            "TEXT:'{HOME}{LET A1,2}{IF A1>5}{LET A1,999}\nDOWN\n",
+            "TEXT:'{IF A1=2}{BRANCH GO_ROW}{LET A1,888}\nDOWN\n",
+            "TEXT:'{LET A1,777}{QUIT}\nDOWN\n",
+            "TEXT:'{LET A1,A1*3}{RIGHT}+A1*2~{CALC}{QUIT}\nDOWN\n",
+            "TEXT:'{LET A1,666}\nENTER\n",
+            "TEXT:/rnc\nTEXT:\\A\nENTER\nTEXT:C1\nENTER\n",
+            "TEXT:/rnc\nTEXT:GO_ROW\nENTER\nTEXT:C4\nENTER\n",
+            "TEXT:/fs\nTEXT:macro\nENTER\nTEXT:/fr\nENTER\n",
+            "ALT+A",
+        ),
+        None,
+    );
+    assert!(lines[0].starts_with("B1: +A1*2"));
+    assert_eq!(&lines[4][5..23], "        6       12");
+    assert_eq!(lines[24].trim_end(), "macro.wk1  CALC");
+}
+
+#[test]
+fn worksheet_macro_prompts_recover_from_invalid_input_and_can_be_cancelled() {
+    let workspace = Workspace::new();
+    let source = concat!(
+        "RIGHT\nRIGHT\n",
+        "TEXT:'{GETNUMBER \"How many?\", A1}{GETLABEL \"Item, please\", B1}{BLANK A1}{QUIT}\nENTER\n",
+        "TEXT:/rnc\nTEXT:\\P\nENTER\nTEXT:C1\nENTER\nALT+P\n",
+    );
+    let lines = workspace.run(source, None);
+    assert_eq!(lines[2].trim_end(), "How many?");
+    let lines = workspace.run(&format!("{source}TEXT:bad\nENTER"), None);
+    assert!(lines[0].ends_with("ERROR"));
+    assert!(lines[24].contains("Enter a finite number"));
+    let lines = workspace.run(&format!("{source}TEXT:42\nENTER"), None);
+    assert_eq!(lines[2].trim_end(), "Item, please");
+    assert_eq!(&lines[4][5..14], "       42");
+    let lines = workspace.run(&format!("{source}TEXT:42\nENTER\nESC\nF9"), None);
+    assert!(lines[0].ends_with("READY"));
+    assert_eq!(&lines[4][5..23], "       42         ");
+    let lines = workspace.run(&format!("{source}TEXT:42\nENTER\nTEXT:pears\nENTER"), None);
+    assert_eq!(&lines[4][5..23], "         pears    ");
+}
+
+#[test]
+fn worksheet_macro_stops_cycles_and_accepts_keys_after_the_error() {
+    let workspace = Workspace::new();
+    let source = concat!(
+        "TEXT:'{BRANCH A1}\nENTER\n",
+        "TEXT:/rnc\nTEXT:\\Z\nENTER\nTEXT:A1\nENTER\nALT+Z\n",
+    );
+    let lines = workspace.run(source, None);
+    assert!(lines[0].ends_with("ERROR"));
+    assert!(lines[24].contains("Macro step limit (10000) exceeded"));
+    let lines = workspace.run(&format!("{source}ESC\nRIGHT\nTEXT:7\nENTER"), None);
+    assert!(lines[0].starts_with("B1: 7"));
+    assert!(lines[0].ends_with("READY"));
+}
+
+#[test]
+fn worksheet_macro_reuses_edit_navigation_and_slash_menu_keys() {
+    let workspace = Workspace::new();
+    let lines = workspace.run(
+        concat!(
+            "RIGHT\nRIGHT\n",
+            "TEXT:'{HOME}10~{EDIT}{BS}2~{DOWN}{RIGHT}8~{DEL}{UP}{LEFT}{PGDN}{PGUP}/r.A2..B2~e{ESC}\nDOWN\n",
+            "TEXT:123\nDOWN\nTEXT:'{LET A1,999}\nENTER\n",
+            "TEXT:/rnc\nTEXT:\\K\nENTER\nTEXT:C1\nENTER\nALT+K",
+        ),
+        None,
+    );
+    assert_eq!(&lines[4][5..14], "       12");
+    assert_eq!(&lines[5][5..23], "                  ");
+    assert!(lines[0].ends_with("READY"));
+}
+
+#[test]
+fn data_fill_uses_defaults_and_recalculates_after_inclusive_descending_fill() {
+    let workspace = Workspace::new();
+    let lines = workspace.run("TEXT:/df\nTEXT:A1..B3\nENTER\nENTER\nENTER\nENTER", None);
+    assert_eq!(&lines[4][5..23], "        0        1");
+    assert_eq!(&lines[5][5..23], "        2        3");
+    assert_eq!(&lines[6][5..23], "        4        5");
+
+    let lines = workspace.run(
+        concat!(
+            "RIGHT\nRIGHT\nTEXT:@SUM(A1..B3)\nENTER\n",
+            "TEXT:/df\nTEXT:A1..B3\nENTER\nTEXT:8\nENTER\nTEXT:-2\nENTER\nTEXT:2\nENTER",
+        ),
+        None,
+    );
+    assert_eq!(&lines[4][5..32], "        8        6       20");
+    assert_eq!(&lines[5][5..23], "        4        2");
+    assert_eq!(&lines[6][5..23], "                  ");
+}
+
+#[test]
+fn data_query_extracts_selected_columns_and_find_steps_through_and_or_matches() {
+    let workspace = Workspace::new();
+    let sheet = concat!(
+        "TEXT:Item\nRIGHT\nTEXT:Zone\nRIGHT\nTEXT:Total\nENTER\n",
+        "DOWN\nLEFT\nLEFT\nTEXT:Apple\nRIGHT\nTEXT:East\nRIGHT\nTEXT:125\nENTER\n",
+        "DOWN\nLEFT\nLEFT\nTEXT:Banana\nRIGHT\nTEXT:East\nRIGHT\nTEXT:30\nENTER\n",
+        "DOWN\nLEFT\nLEFT\nTEXT:Cherry\nRIGHT\nTEXT:West\nRIGHT\nTEXT:120\nENTER\n",
+        "DOWN\nLEFT\nLEFT\nTEXT:Date\nRIGHT\nTEXT:West\nRIGHT\nTEXT:+100+40\nENTER\n",
+        "HOME\nRIGHT\nRIGHT\nRIGHT\nTEXT:Zone\nRIGHT\nTEXT:Total\nRIGHT\n",
+        "TEXT:Total\nRIGHT\nTEXT:Item\nRIGHT\nTEXT:@SUM(F2..F5)\nENTER\n",
+        "DOWN\nLEFT\nTEXT:Old\nLEFT\nTEXT:999\nLEFT\nTEXT:>100\nLEFT\nTEXT:East\nENTER\n",
+        "DOWN\nTEXT:West\nRIGHT\nTEXT:'>=140\nENTER\n",
+        "DOWN\nRIGHT\nTEXT:999\nRIGHT\nTEXT:Stale\nENTER\n",
+        "TEXT:/dqi\nTEXT:A1..C5\nENTER\n",
+        "C\nTEXT:D1..E3\nENTER\nO\nTEXT:F1..G1\nENTER\n",
+    );
+    let lines = workspace.run(&format!("{sheet}E"), None);
+    assert_eq!(&lines[5][50..68], "      125Apple    ");
+    assert_eq!(&lines[6][50..68], "      140Date     ");
+    assert_eq!(&lines[7][50..68], "                  ");
+    assert_eq!(&lines[4][68..77], "      265");
+    assert!(lines[24].contains("Extracted 2 records"));
+
+    let lines = workspace.run(&format!("{sheet}F"), None);
+    assert!(lines[0].starts_with("A2: 'Apple"));
+    assert!(lines[0].ends_with("FIND"));
+    let lines = workspace.run(&format!("{sheet}F\nDOWN\nDOWN"), None);
+    assert!(lines[0].starts_with("A5: 'Date"));
+    assert!(lines[24].contains("Match 2 of 2"));
+    let lines = workspace.run(&format!("{sheet}F\nDOWN\nUP\nENTER"), None);
+    assert!(lines[0].starts_with("A2: 'Apple"));
+    assert!(lines[0].ends_with("MENU"));
+    let lines = workspace.run(&format!("{sheet}F\nESC\nR\nF"), None);
+    assert!(lines[24].contains("Set Input before querying"));
+    let lines = workspace.run(&format!("{sheet}F\nESC\nQ"), None);
+    assert!(lines[0].ends_with("READY"));
 }
