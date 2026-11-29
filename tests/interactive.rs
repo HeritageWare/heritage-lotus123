@@ -420,6 +420,221 @@ fn file_save_failure_leaves_destination_and_pending_edits_intact() {
 }
 
 #[test]
+fn file_combine_copies_entire_file_and_named_range_at_the_pointer() {
+    let workspace = Workspace::new();
+    workspace.run(
+        concat!(
+            "RIGHT\nDOWN\nTEXT:8\nENTER\n",
+            "TEXT:/rnc\nTEXT:SOURCE_VALUE\nENTER\nTEXT:B2\nENTER\n",
+            "TEXT:/rnc\nTEXT:SOURCE_BLOCK\nENTER\nTEXT:B2..C2\nENTER\n",
+            "RIGHT\nTEXT:+SOURCE_VALUE+B2\nRIGHT\nTEXT:Source label\nENTER\n",
+            "TEXT:/fs\nTEXT:source.WK1\nENTER"
+        ),
+        None,
+    );
+    for (scope, label) in [
+        ("e\n", "Source la"),
+        ("n\nTEXT:source_block\nENTER\n", "Keep"),
+    ] {
+        let lines = workspace.run(
+            &format!(
+                concat!(
+                    "RIGHT\nDOWN\nTEXT:3\nENTER\n",
+                    "RIGHT\nRIGHT\nDOWN\nDOWN\nTEXT:Old\nRIGHT\nTEXT:0\nRIGHT\nTEXT:Keep\nENTER\n",
+                    "LEFT\nLEFT\nTEXT:/fcc{scope}TEXT:source.WK1\nENTER\nRIGHT"
+                ),
+                scope = scope
+            ),
+            None,
+        );
+        assert!(lines[0].starts_with("E4: +$B$2+D4"), "{}", lines[0]);
+        assert_eq!(lines[7][32..41].trim(), "8");
+        assert_eq!(lines[7][41..50].trim(), "11");
+        assert_eq!(lines[7][50..59].trim(), label);
+    }
+}
+
+#[test]
+fn file_combine_adds_and_subtracts_in_both_scopes() {
+    let workspace = Workspace::new();
+    workspace.run(
+        concat!(
+            "DOWN\nRIGHT\nTEXT:2\nRIGHT\nTEXT:+B2*3\nRIGHT\nTEXT:9\nRIGHT\nTEXT:12\nRIGHT\nTEXT:99\nENTER\n",
+            "TEXT:/rnc\nTEXT:COUNTS\nENTER\nTEXT:B2..E2\nENTER\n",
+            "TEXT:/fs\nTEXT:source\nENTER"
+        ),
+        None,
+    );
+    for (mode, scope, expected) in [
+        ('a', "e\n", ["12", "6", "Keep", "12", "99"]),
+        (
+            'a',
+            "n\nTEXT:COUNTS\nENTER\n",
+            ["12", "6", "Keep", "12", ""],
+        ),
+        ('s', "e\n", ["8", "-6", "Keep", "8", "-99"]),
+        ('s', "n\nTEXT:B2..E2\nENTER\n", ["8", "-6", "Keep", "8", ""]),
+    ] {
+        let lines = workspace.run(
+            &format!(concat!(
+                "RIGHT\nDOWN\nTEXT:10\nENTER\nRIGHT\nRIGHT\nTEXT:Keep\nRIGHT\nTEXT:+B2\nENTER\n",
+                "LEFT\nLEFT\nLEFT\nTEXT:/fc{mode}{scope}TEXT:source\nENTER"
+            ), mode = mode, scope = scope),
+            None,
+        );
+        assert!(lines[0].starts_with("B2:"), "{}", lines[0]);
+        for (start, value) in (14..59).step_by(9).zip(expected) {
+            assert_eq!(lines[5][start..start + 9].trim(), value);
+        }
+    }
+}
+
+#[test]
+fn file_combine_rejects_invalid_input_and_can_retry_at_the_same_pointer() {
+    let workspace = Workspace::new();
+    workspace.write("broken.wk1", b"invalid");
+    workspace.write("good.wk1", FIXTURE);
+    for (name, message) in [
+        ("../good.wk1", "in the working directory"),
+        ("good.txt", "Use the .wk1 filename extension"),
+        ("broken.wk1", "Cannot combine broken.wk1"),
+    ] {
+        let lines = workspace.run(
+            &format!("TEXT:17\nENTER\nTEXT:/fcce\nTEXT:{name}\nENTER"),
+            None,
+        );
+        assert!(lines[0].starts_with("A1: 17"));
+        assert!(lines[0].ends_with("ERROR"));
+        assert!(lines[24].contains(message), "{}", lines[24]);
+    }
+    let lines = workspace.run(
+        "TEXT:17\nENTER\nTEXT:/fccn\nTEXT:UNKNOWN\nENTER\nTEXT:good\nENTER",
+        None,
+    );
+    assert!(lines[0].starts_with("A1: 17"));
+    assert!(lines[24].contains("Unknown source cell range or name"));
+
+    let lines = workspace.run(
+        concat!(
+            "RIGHT\nTEXT:17\nENTER\nTEXT:/fcce\nTEXT:invalid\nENTER\nESC\nHOME\n",
+            "DELETE\nDELETE\nDELETE\nDELETE\nDELETE\nDELETE\nDELETE\nTEXT:good\nENTER"
+        ),
+        None,
+    );
+    assert!(lines[0].starts_with("B1: (F0) -42"), "{}", lines[0]);
+    assert!(lines[24].contains("Combined good.wk1"));
+}
+
+#[test]
+fn file_xtract_formulas_reopens_with_rebased_references() {
+    let workspace = Workspace::new();
+    let lines = workspace.run(
+        concat!(
+            "RIGHT\nRIGHT\nDOWN\nDOWN\nTEXT:5\nRIGHT\nTEXT:+C3*2\nRIGHT\nTEXT:Label\nENTER\n",
+            "TEXT:/fs\nTEXT:original\nENTER\n",
+            "TEXT:/fxf\nTEXT:formulas\nENTER\nTEXT:C3..E3\nENTER"
+        ),
+        None,
+    );
+    assert!(lines[0].starts_with("E3: 'Label"));
+    assert!(lines[24].contains("original.wk1"));
+    assert!(lines[24].contains("Extracted formulas.wk1"));
+    let lines = workspace.run("TEXT:/fr\nENTER\nTEXT:7\nENTER\nRIGHT", None);
+    assert!(lines[0].starts_with("B1: +A1*2"), "{}", lines[0]);
+    assert_eq!(lines[4][14..23].trim(), "14");
+    assert_eq!(lines[4][23..32].trim(), "Label");
+
+    let bytes = fs::read(workspace.0.join("formulas.wk1")).unwrap();
+    let wk1 = Worksheet::parse(&bytes).unwrap();
+    assert_eq!(wk1.cells().len(), 3);
+    assert!(matches!(wk1.cells()[1].value, Value::Formula { .. }));
+}
+
+#[test]
+fn file_xtract_values_round_trips_as_static_workbook_cells() {
+    let workspace = Workspace::new();
+    let lines = workspace.run(
+        concat!(
+            "RIGHT\nDOWN\nTEXT:5\nRIGHT\nTEXT:+B2*2\nRIGHT\nTEXT:+\"café\"\nENTER\n",
+            "TEXT:/fxv\nTEXT:values.WK1\nENTER\nTEXT:B2..D2\nENTER\nTEXT:/q"
+        ),
+        None,
+    );
+    assert!(lines[2].contains("modified worksheet"));
+    let bytes = fs::read(workspace.0.join("values.WK1")).unwrap();
+    let wk1 = Worksheet::parse(&bytes).unwrap();
+    assert_eq!(wk1.cells().len(), 3);
+    assert_eq!(wk1.cells()[1].value, Value::Integer(10));
+    assert!(matches!(
+        wk1.cells()[2].value,
+        Value::Label {
+            bytes: b"caf\x82",
+            ..
+        }
+    ));
+
+    let lines = workspace.run(
+        "RIGHT\nDOWN\nTEXT:/fcce\nTEXT:values.WK1\nENTER\nTEXT:7\nENTER\nRIGHT",
+        None,
+    );
+    assert!(lines[0].starts_with("C2: 10"));
+    assert!(lines[5].contains("café"));
+}
+
+#[test]
+fn file_xtract_confirms_replacement_and_keeps_the_previous_file_on_failure() {
+    let workspace = Workspace::new();
+    workspace.write("existing.wk1", FIXTURE);
+    let lines = workspace.run("TEXT:9\nENTER\nTEXT:/fxv\nTEXT:../outside\nENTER", None);
+    assert!(lines[24].contains("in the working directory"));
+    let lines = workspace.run(
+        "TEXT:9\nENTER\nTEXT:/fxv\nTEXT:existing\nENTER\nENTER\nC",
+        None,
+    );
+    assert!(lines[0].starts_with("A1: 9"));
+    let lines = workspace.run(
+        "TEXT:漢\nENTER\nTEXT:/fxv\nTEXT:existing\nENTER\nENTER\nR",
+        None,
+    );
+    assert!(lines[24].contains("text outside CP437"));
+    assert_eq!(fs::read(workspace.0.join("existing.wk1")).unwrap(), FIXTURE);
+
+    let lines = workspace.run(
+        "TEXT:9\nENTER\nTEXT:/fxv\nTEXT:existing\nENTER\nENTER\nR",
+        None,
+    );
+    assert!(lines[24].contains("Extracted existing.wk1"));
+    let lines = workspace.run("TEXT:/fr\nENTER", None);
+    assert!(lines[0].starts_with("A1: 9"));
+}
+
+#[test]
+fn data_distribution_uses_named_values_and_pointed_bins_with_an_overflow_row() {
+    let workspace = Workspace::new();
+    let setup = concat!(
+        "TEXT:-2\nDOWN\nTEXT:0\nDOWN\nTEXT:5\nDOWN\nTEXT:10\nDOWN\nTEXT:+A4+1\nDOWN\nTEXT:Ignore\nENTER\n",
+        "TEXT:/rnc\nTEXT:SCORES\nENTER\nTEXT:A1..A7\nENTER\n",
+        "HOME\nRIGHT\nRIGHT\nTEXT:0\nDOWN\nTEXT:10\nENTER\nHOME\nRIGHT\n",
+    );
+    let lines = workspace.run(
+        &format!("{setup}TEXT:/dd\nTEXT:SCORES\nENTER\nRIGHT\n.\nDOWN\nENTER"),
+        None,
+    );
+    assert!(lines[0].starts_with("B1:"));
+    for (row, count) in lines[4..7].iter().zip(["2", "2", "1"]) {
+        assert_eq!(row[32..41].trim(), count);
+    }
+    assert!(lines[24].contains("Calculated distribution"));
+
+    let lines = workspace.run(
+        &format!("{setup}TEXT:/dd\nTEXT:SCORES\nENTER\nTEXT:C1..D1\nENTER"),
+        None,
+    );
+    assert!(lines[24].contains("Bin-Range must be a single column"));
+    assert!(lines[4][32..41].trim().is_empty());
+}
+
+#[test]
 fn point_mode_builds_a_range_formula_with_arrows_and_period() {
     let keys = parse_scripted_keys(concat!(
         "TEXT:2\nDOWN\nTEXT:3\nDOWN\nTEXT:4\nENTER\nHOME\nRIGHT\n",

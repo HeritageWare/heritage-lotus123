@@ -439,15 +439,10 @@ fn encode(sheet: &Sheet) -> Result<Vec<u8>, Box<dyn StdError>> {
     if sheet.recalculation() == Recalculation::Manual {
         output.record(CALCMODE, &[0])?;
     }
-    let mut dimensions = [0xffff; 4];
-    if let Some((first, _)) = sheet.cells().next() {
-        dimensions = [first.col(), first.row(), first.col(), first.row()];
-        for (address, _) in sheet.cells() {
-            dimensions[0] = dimensions[0].min(address.col());
-            dimensions[2] = dimensions[2].max(address.col());
-            dimensions[3] = dimensions[3].max(address.row());
-        }
-    }
+    let dimensions = sheet.used_range().map_or([0xffff; 4], |range| {
+        let (first, last) = range.endpoints();
+        [first.col(), first.row(), last.col(), last.row()]
+    });
     output.record(DIMENSIONS, &dimensions.map(u16::to_le_bytes).concat())?;
     if sheet.titles != WorksheetTitles::default() {
         output.record(WINDOW1, &encode_window(&sheet.titles))?;

@@ -4,7 +4,7 @@ use std::ffi::OsStr;
 use std::fs;
 use std::io;
 use std::ops::Range;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use heritage_dos_console::{
     Attr, COLS, CodePage, Color, ConsoleBackend, KeyCode, KeyEvent, ROWS, ScreenBuffer,
@@ -14,8 +14,8 @@ use crate::formula::CalcValue;
 use crate::print::{Margin, PrintFile, PrintSettings};
 use crate::query::Query;
 use crate::sheet::{
-    Address, COLUMNS, CellContent, CellRange, Format, MAX_DECIMALS, MAX_WIDTH, ROWS as SHEET_ROWS,
-    Recalculation, Sheet, WorksheetTitles, range_name,
+    Address, COLUMNS, CellContent, CellRange, CombineMode, Format, MAX_DECIMALS, MAX_WIDTH,
+    ROWS as SHEET_ROWS, Recalculation, Sheet, WorksheetTitles, XtractMode, range_name,
 };
 
 mod graph;
@@ -41,7 +41,7 @@ const ERROR: Attr = Attr::new(Color::White, Color::Red);
 pub struct Session {
     sheet: Sheet,
     file: Option<PathBuf>,
-    pending_save: Option<PathBuf>,
+    pending_save: Option<WorksheetSave>,
     modified: bool,
     address: Address,
     range_anchor: Option<Address>,
@@ -447,11 +447,11 @@ impl Session {
                 self.finish_change();
             }
             Action::Replace => {
-                let path = self.pending_save.take().unwrap();
-                match self.save(path.clone(), true) {
+                let save = self.pending_save.take().unwrap();
+                match self.save(&save, true) {
                     Ok(()) => self.close_menu(),
                     Err(error) => {
-                        self.pending_save = Some(path);
+                        self.pending_save = Some(save);
                         self.error = Some(error);
                     }
                 }
@@ -584,7 +584,7 @@ impl Session {
                 .or_else(|| self.range_anchor.map(|_| self.active_range()))
                 .map_or_else(String::new, |range| range.to_string()),
             Prompt::NameLabels { .. } => self.active_range().to_string(),
-            Prompt::FillRange => self
+            Prompt::FillRange | Prompt::DistributionValues => self
                 .range_anchor
                 .map_or_else(String::new, |_| self.active_range().to_string()),
             Prompt::QueryRange(kind) => kind
@@ -886,20 +886,70 @@ impl Session {
                     }
                     path
                 };
-                match fs::symlink_metadata(&path) {
-                    Ok(metadata) if metadata.is_dir() => {
-                        return Err("Enter a filename, not a directory".to_owned());
-                    }
-                    Ok(_) => {
-                        self.pending_save = Some(path);
-                        self.menus.push(MenuCursor::new(REPLACE));
-                        return Ok(Mode::Menu);
-                    }
-                    Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                        self.save(path, false)?
-                    }
-                    Err(error) => return Err(format!("Cannot save {}. {error}", filename(&path))),
+                return self.confirm_save(WorksheetSave {
+                    path,
+                    extracted: None,
+                });
+            }
+            Prompt::CombineRange(mode) => {
+                if CellRange::parse(&text).is_none() && range_name(&text).is_none() {
+                    return Err("Enter a source range or range name".to_owned());
                 }
+                let mut next = Entry::new(Prompt::CombineFilename(mode), "");
+                next.detail = text;
+                return Ok(Mode::Input(next));
+            }
+            Prompt::CombineFilename(mode) => {
+                let path = local_wk1_path(&text)?;
+                let error = |error: &dyn std::fmt::Display| {
+                    format!("Cannot combine {}. {error}", filename(&path))
+                };
+                if !fs::symlink_metadata(&path)
+                    .map_err(|err| error(&err))?
+                    .is_file()
+                {
+                    return Err(error(&"Choose a regular WK1 file in the working directory"));
+                }
+                let range = (!entry.detail.is_empty()).then_some(entry.detail.as_str());
+                let changed = self
+                    .sheet
+                    .combine_file(&path, range, self.address, mode)
+                    .map_err(|err| error(&err))?;
+                self.modified |= changed;
+                self.range_anchor = None;
+                self.notice = format!("Combined {}", filename(&path));
+            }
+            Prompt::XtractFilename(mode) => {
+                let path = local_wk1_path(&text)?;
+                let mut next =
+                    Entry::prefilled(Prompt::XtractRange(mode), &self.active_range().to_string());
+                next.detail = path.into_os_string().into_string().unwrap();
+                return Ok(Mode::Input(next));
+            }
+            Prompt::XtractRange(mode) => {
+                let range = self.resolve_range(&text)?;
+                let extracted = self
+                    .sheet
+                    .xtract(range, mode)
+                    .map_err(|_| "Cannot relocate formulas in the extracted range".to_owned())?;
+                return self.confirm_save(WorksheetSave {
+                    path: PathBuf::from(&entry.detail),
+                    extracted: Some(extracted),
+                });
+            }
+            Prompt::DistributionValues => {
+                let values = self.resolve_range(&text)?;
+                return Ok(Mode::Input(Entry::new(
+                    Prompt::DistributionBins(values),
+                    "",
+                )));
+            }
+            Prompt::DistributionBins(values) => {
+                let bins = self.resolve_range(&text)?;
+                self.sheet.data_distribution(values, bins)?;
+                self.modified = true;
+                self.range_anchor = None;
+                self.notice = "Calculated distribution".to_owned();
             }
             Prompt::PrintFilename => {
                 let file = PrintFile::open(&text)?;
@@ -993,13 +1043,39 @@ impl Session {
         Ok(())
     }
 
-    fn save(&mut self, path: PathBuf, replace: bool) -> Result<(), String> {
-        self.sheet
-            .save(&path, replace)
-            .map_err(|error| format!("Cannot save {}. {error}", filename(&path)))?;
-        self.file = Some(path);
-        self.modified = false;
-        self.notice = "Saved".to_owned();
+    fn confirm_save(&mut self, save: WorksheetSave) -> Result<Mode, String> {
+        match fs::symlink_metadata(&save.path) {
+            Ok(metadata) if metadata.is_dir() => {
+                return Err("Enter a filename, not a directory".to_owned());
+            }
+            Ok(metadata) if save.extracted.is_some() && !metadata.is_file() => {
+                return Err("Choose a regular WK1 file in the working directory".to_owned());
+            }
+            Ok(_) => {
+                self.pending_save = Some(save);
+                self.menus.push(MenuCursor::new(REPLACE));
+                return Ok(Mode::Menu);
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => self.save(&save, false)?,
+            Err(error) => return Err(save.error(error)),
+        }
+        Ok(Mode::Ready)
+    }
+
+    fn save(&mut self, save: &WorksheetSave, replace: bool) -> Result<(), String> {
+        if let Some(extracted) = &save.extracted {
+            extracted
+                .save(&save.path, replace)
+                .map_err(|error| save.error(error))?;
+            self.notice = format!("Extracted {}", filename(&save.path));
+        } else {
+            self.sheet
+                .save(&save.path, replace)
+                .map_err(|error| save.error(error))?;
+            self.file = Some(save.path.clone());
+            self.modified = false;
+            self.notice = "Saved".to_owned();
+        }
         Ok(())
     }
 
@@ -1299,6 +1375,24 @@ fn filename(path: &Path) -> std::borrow::Cow<'_, str> {
         .to_string_lossy()
 }
 
+fn local_wk1_path(name: &str) -> Result<PathBuf, String> {
+    let name = name.trim();
+    let mut path = PathBuf::from(name);
+    if name.contains(['\\', ':', '\0'])
+        || !matches!(path.components().next(), Some(Component::Normal(part)) if part == OsStr::new(name))
+    {
+        return Err("Enter a WK1 filename in the working directory".to_owned());
+    }
+    match path.extension() {
+        None => {
+            path.set_extension("wk1");
+        }
+        Some(ext) if ext.eq_ignore_ascii_case("wk1") => {}
+        Some(_) => return Err("Use the .wk1 filename extension".to_owned()),
+    }
+    Ok(path)
+}
+
 fn is_arrow(code: KeyCode) -> bool {
     matches!(
         code,
@@ -1382,6 +1476,12 @@ enum Prompt {
     ValueTo { transpose: bool, source: CellRange },
     Selection,
     Save,
+    CombineRange(CombineMode),
+    CombineFilename(CombineMode),
+    XtractFilename(XtractMode),
+    XtractRange(XtractMode),
+    DistributionValues,
+    DistributionBins(CellRange),
     PrintFilename,
     PrintRange,
     PrintHeader,
@@ -1456,6 +1556,12 @@ impl Prompt {
             Self::ValueTo { .. } => "To. Enter the top-left destination cell.",
             Self::Selection => "Enter a cell or range to select, such as A1..C4.",
             Self::Save => "Enter a WK1 filename to save.",
+            Self::CombineRange(_) => "Enter the source range or range name in the file on disk.",
+            Self::CombineFilename(_) => "Enter the source WK1 filename.",
+            Self::XtractFilename(_) => "Enter a WK1 filename for the extracted range.",
+            Self::XtractRange(_) => "Enter the cell, range, or name to extract.",
+            Self::DistributionValues => "Values-Range. Enter the data to count.",
+            Self::DistributionBins(_) => "Bin-Range. Enter a column of ascending numeric limits.",
             Self::PrintFilename => "Enter a report filename. The default extension is .prn.",
             Self::PrintRange => "Enter a cell or range to print, such as A1..D10.",
             Self::PrintHeader => {
@@ -1509,7 +1615,7 @@ impl DecimalFormat {
 
 struct Entry {
     prompt: Prompt,
-    // The name being defined, or the question displayed by a macro input command.
+    // Text carried from another prompt, or the question for a macro input command.
     detail: String,
     text: Vec<char>,
     cursor: usize,
@@ -1556,6 +1662,9 @@ impl Entry {
                 | Prompt::TableRange
                 | Prompt::TableInput(_)
                 | Prompt::GraphRange(_)
+                | Prompt::XtractRange(_)
+                | Prompt::DistributionValues
+                | Prompt::DistributionBins(_)
         ) {
             return !self.changed;
         }
@@ -1631,6 +1740,22 @@ struct FilePicker {
     paths: Vec<PathBuf>,
     selected: usize,
     top: usize,
+}
+
+struct WorksheetSave {
+    path: PathBuf,
+    extracted: Option<Sheet>,
+}
+
+impl WorksheetSave {
+    fn error(&self, error: impl std::fmt::Display) -> String {
+        let command = if self.extracted.is_some() {
+            "extract"
+        } else {
+            "save"
+        };
+        format!("Cannot {command} {}. {error}", filename(&self.path))
+    }
 }
 
 impl FilePicker {
@@ -1790,7 +1915,7 @@ const ROOT: &[MenuItem] = &[
     ),
     MenuItem::new(
         "File",
-        "Retrieve  Save  Combine  Extract  List  Delete",
+        "Retrieve  Save  Combine  Xtract  List  Delete",
         Action::Submenu(FILE),
     ),
     MenuItem::new("Print", "Printer  File  Quit", Action::Submenu(PRINT)),
@@ -2010,14 +2135,60 @@ const FILE: &[MenuItem] = &[
         "Save the worksheet to a WK1 file.",
         Action::Prompt(Prompt::Save),
     ),
-    MenuItem::unavailable("Combine"),
-    MenuItem::unavailable("Extract"),
+    MenuItem::new("Combine", "Copy  Add  Subtract", Action::Submenu(COMBINE)),
+    MenuItem::new("Xtract", "Formulas  Values", Action::Submenu(XTRACT)),
     MenuItem::new(
         "List",
         "List WK1 worksheets in the current directory.",
         Action::Files(false),
     ),
     MenuItem::unavailable("Delete"),
+];
+
+const COMBINE: &[MenuItem] = &[
+    MenuItem::new(
+        "Copy",
+        "Copy source cells into the worksheet.",
+        Action::Submenu(&combine_items(CombineMode::Copy)),
+    ),
+    MenuItem::new(
+        "Add",
+        "Add numeric source values.",
+        Action::Submenu(&combine_items(CombineMode::Add)),
+    ),
+    MenuItem::new(
+        "Subtract",
+        "Subtract numeric source values.",
+        Action::Submenu(&combine_items(CombineMode::Subtract)),
+    ),
+];
+
+const fn combine_items(mode: CombineMode) -> [MenuItem; 2] {
+    [
+        MenuItem::new(
+            "Entire-File",
+            "Use all data in the source WK1 file.",
+            Action::Prompt(Prompt::CombineFilename(mode)),
+        ),
+        MenuItem::new(
+            "Named/Specified-Range",
+            "Use a range in the source WK1 file.",
+            Action::Prompt(Prompt::CombineRange(mode)),
+        ),
+    ]
+}
+
+const XTRACT: &[MenuItem] = &[
+    MenuItem::new(
+        "Formulas",
+        "Save a range with formulas adjusted to its new location.",
+        Action::Prompt(Prompt::XtractFilename(XtractMode::Formulas)),
+    ),
+    MenuItem::new(
+        "Values",
+        "Save a range with current formula results.",
+        Action::Prompt(Prompt::XtractFilename(XtractMode::Values)),
+    ),
 ];
 
 static REPLACE: &[MenuItem] = &[
@@ -2261,7 +2432,11 @@ const DATA: &[MenuItem] = &[
         Action::Submenu(SORT),
     ),
     MenuItem::new("Table", "1  2", Action::Submenu(DATA_TABLE)),
-    MenuItem::unavailable("Distribution"),
+    MenuItem::new(
+        "Distribution",
+        "Count values in bins.",
+        Action::Prompt(Prompt::DistributionValues),
+    ),
     MenuItem::new(
         "Fill",
         "Fill a range with a numeric sequence.",

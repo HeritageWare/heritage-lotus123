@@ -116,9 +116,14 @@ impl CellRange {
     }
 
     fn at(self, first: Address) -> Option<Self> {
-        let col = first.col() + (self.last.col() - self.first.col());
-        let row = first.row() + (self.last.row() - self.first.row());
-        Some(Self::new(first, Address::new(col, row)?))
+        Some(Self::new(first, self.shift_to(self.last, first)?))
+    }
+
+    fn shift_to(self, address: Address, target: Address) -> Option<Address> {
+        Address::new(
+            target.col() + (address.col() - self.first.col()),
+            target.row() + (address.row() - self.first.row()),
+        )
     }
 }
 
@@ -257,6 +262,17 @@ impl CellContent {
         }
     }
 
+    fn numeric_value(&self) -> Option<f64> {
+        match self {
+            Self::Number(value)
+            | Self::Formula {
+                cached: CalcValue::Number(value),
+                ..
+            } if value.is_finite() => Some(*value),
+            _ => None,
+        }
+    }
+
     fn frozen(&self) -> (Self, Option<Formula>) {
         match self {
             Self::Formula { cached, .. } => Self::from_value(cached.clone()),
@@ -342,6 +358,19 @@ pub enum Recalculation {
     Manual,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum CombineMode {
+    Copy,
+    Add,
+    Subtract,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum XtractMode {
+    Formulas,
+    Values,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct WorksheetTitles {
     pub rows: Range<u16>,
@@ -384,13 +413,19 @@ impl Sheet {
     }
 
     pub fn from_wk1(worksheet: &Worksheet<'_>) -> Self {
+        Self::import_wk1(worksheet, &formula::NamedReferences::new(&worksheet.names))
+    }
+
+    fn import_wk1(
+        worksheet: &Worksheet<'_>,
+        named_references: &formula::NamedReferences<'_>,
+    ) -> Self {
         let mut sheet = Self {
             names: worksheet.names.clone(),
             titles: worksheet.titles.clone(),
             recalculation: worksheet.recalculation,
             ..Self::default()
         };
-        let named_references = formula::NamedReferences::new(&worksheet.names);
         let mut string_caches = HashMap::new();
         for (&col, &width) in &worksheet.widths {
             sheet.set_column_width(col, if width == 0 { DEFAULT_WIDTH } else { width });
@@ -426,7 +461,7 @@ impl Sheet {
                 } => {
                     meta.tokens = Some(tokens.to_vec());
                     let source = if let Ok((source, formula)) =
-                        Formula::from_wk1(tokens, address, &named_references)
+                        Formula::from_wk1(tokens, address, named_references)
                     {
                         if formula.uses_names() {
                             meta.tokens = None;
@@ -494,6 +529,21 @@ impl Sheet {
 
     pub(crate) fn cells(&self) -> impl Iterator<Item = (Address, &Cell)> {
         self.cells.iter().map(|(&address, cell)| (address, cell))
+    }
+
+    pub(crate) fn used_range(&self) -> Option<CellRange> {
+        let first_row = self.cells.first_key_value()?.0.row();
+        let last_row = self.cells.last_key_value()?.0.row();
+        let (first_col, last_col) = self
+            .cells
+            .keys()
+            .fold((COLUMNS - 1, 0), |(first, last), address| {
+                (first.min(address.col()), last.max(address.col()))
+            });
+        Some(CellRange::new(
+            Address::new(first_col, first_row).unwrap(),
+            Address::new(last_col, last_row).unwrap(),
+        ))
     }
 
     pub(crate) fn metadata(&self, address: Address) -> Option<&CellMetadata> {
@@ -841,18 +891,7 @@ impl Sheet {
         if from == target {
             return Ok(());
         }
-        let cells = self
-            .addresses_in(from)
-            .into_iter()
-            .map(|address| {
-                let target = Address::new(
-                    to.col() + (address.col() - from.first.col()),
-                    to.row() + (address.row() - from.first.row()),
-                )
-                .unwrap();
-                self.relocate(address, target, !moving)
-            })
-            .collect::<Result<Vec<_>, _>>()?;
+        let cells = self.relocate_range(from, to, !moving)?;
         if moving {
             self.clear_range(from);
         }
@@ -878,29 +917,182 @@ impl Sheet {
         let cells = self
             .addresses_in(source)
             .into_iter()
-            .map(|address| {
-                let mut cell = self.cells[&address].clone();
-                let mut metadata = self.metadata.get(&address).cloned();
-                let mut formula = None;
-                if let Some(content @ CellContent::Formula { .. }) = &cell.content {
-                    let (value, constant_error) = content.frozen();
-                    cell.content = Some(value);
-                    formula = constant_error;
-                    if let Some(meta) = &mut metadata {
-                        meta.tokens = None;
-                        meta.prefix = None;
-                    }
-                }
-                RelocatedCell {
-                    address: destination(address).unwrap(),
-                    cell,
-                    formula,
-                    metadata,
-                }
-            })
+            .map(|address| self.relocate_value(address, destination(address).unwrap()))
             .collect();
         self.clear_range(output);
         self.place(cells);
+        self.after_edit();
+        Ok(())
+    }
+
+    pub(crate) fn combine_file(
+        &mut self,
+        path: &Path,
+        range: Option<&str>,
+        target: Address,
+        mode: CombineMode,
+    ) -> Result<bool, Box<dyn Error>> {
+        let bytes = wk1::read_file(path)?;
+        let worksheet = Worksheet::parse(&bytes)?;
+        // WK1 stores named operands as absolute coordinates. Combine leaves the destination names alone.
+        let source = Self::import_wk1(&worksheet, &formula::NamedReferences::default());
+        let range = match range {
+            Some(text) => Some(
+                source
+                    .resolve_range(text)
+                    .ok_or("Unknown source cell range or name")?,
+            ),
+            None => source.used_range(),
+        };
+        let Some(range) = range else {
+            return Ok(false);
+        };
+        Ok(self.combine(&source, range, target, mode)?)
+    }
+
+    fn combine(
+        &mut self,
+        source: &Self,
+        range: CellRange,
+        target: Address,
+        mode: CombineMode,
+    ) -> Result<bool, String> {
+        range
+            .at(target)
+            .ok_or("Combined range extends beyond the worksheet")?;
+        let mut incoming = Vec::new();
+        for from in source.addresses_in(range) {
+            let Some(content) = &source.cells[&from].content else {
+                continue;
+            };
+            let to = range.shift_to(from, target).unwrap();
+            let cell = match mode {
+                CombineMode::Copy => source
+                    .relocate(from, to, true)
+                    .map_err(|_| format!("Cannot copy the formula in {from}"))?,
+                CombineMode::Add | CombineMode::Subtract => {
+                    let Some(value) = content.numeric_value() else {
+                        continue;
+                    };
+                    let previous = match self.cell(to).and_then(|cell| cell.content.as_ref()) {
+                        None => 0.0,
+                        Some(CellContent::Number(n)) => *n,
+                        _ => continue,
+                    };
+                    let result = match mode {
+                        CombineMode::Subtract => previous - value,
+                        _ => previous + value,
+                    };
+                    if !result.is_finite() {
+                        return Err(format!("Combined value in {to} is out of range"));
+                    }
+                    RelocatedCell {
+                        address: to,
+                        cell: Cell {
+                            content: Some(CellContent::Number(result)),
+                            format: source.cells[&from].format,
+                        },
+                        formula: None,
+                        metadata: source.metadata(from).and_then(|meta| meta.format).map(
+                            |format| CellMetadata {
+                                format: Some(format),
+                                ..CellMetadata::default()
+                            },
+                        ),
+                    }
+                }
+            };
+            incoming.push(cell);
+        }
+        if incoming.is_empty() {
+            return Ok(false);
+        }
+        self.place(incoming);
+        self.after_edit();
+        Ok(true)
+    }
+
+    pub(crate) fn xtract(&self, range: CellRange, mode: XtractMode) -> Result<Self, ParseError> {
+        let origin = Address::default();
+        let mut output = Self {
+            recalculation: self.recalculation,
+            ..Self::default()
+        };
+        for (to, from) in (0..).zip(range.first.col()..=range.last.col()) {
+            output.set_column_width(to, self.column_width(from));
+        }
+        for (name, range_name) in &self.names {
+            if range.contains(range_name.first) && range.contains(range_name.last) {
+                let first = range.shift_to(range_name.first, origin).unwrap();
+                let last = range.shift_to(range_name.last, origin).unwrap();
+                output
+                    .names
+                    .insert(name.clone(), CellRange::new(first, last));
+            }
+        }
+        let cells = match mode {
+            XtractMode::Formulas => self.relocate_range(range, origin, true)?,
+            XtractMode::Values => self
+                .addresses_in(range)
+                .into_iter()
+                .map(|from| self.relocate_value(from, range.shift_to(from, origin).unwrap()))
+                .collect(),
+        };
+        output.place(cells);
+        if output.recalculation == Recalculation::Automatic && matches!(mode, XtractMode::Formulas)
+        {
+            output.calculate();
+        }
+        Ok(output)
+    }
+
+    pub(crate) fn data_distribution(
+        &mut self,
+        values: CellRange,
+        bins: CellRange,
+    ) -> Result<(), String> {
+        let (first, last) = bins.endpoints();
+        if first.col() != last.col() {
+            return Err("Bin-Range must be a single column".to_owned());
+        }
+        let column = first.col() + 1;
+        let overflow = last.row() + 1;
+        Address::new(column, overflow).ok_or("Distribution results extend beyond the worksheet")?;
+
+        let mut thresholds = Vec::new();
+        for address in bins.addresses() {
+            let threshold = self
+                .cell(address)
+                .and_then(|cell| cell.content.as_ref())
+                .and_then(CellContent::numeric_value)
+                .ok_or_else(|| format!("Enter a numeric bin in {address}"))?;
+            if thresholds
+                .last()
+                .is_some_and(|&previous| previous >= threshold)
+            {
+                return Err("Bin-Range values must be in strictly ascending order".to_owned());
+            }
+            thresholds.push(threshold);
+        }
+
+        let mut counts = vec![0u32; thresholds.len() + 1];
+        for address in self.addresses_in(values) {
+            if let Some(value) = self.cells[&address]
+                .content
+                .as_ref()
+                .and_then(CellContent::numeric_value)
+            {
+                let bin = thresholds.partition_point(|&threshold| threshold < value);
+                counts[bin] += 1;
+            }
+        }
+        for (row, count) in (first.row()..=overflow).zip(counts) {
+            self.set_content(
+                Address::new(column, row).unwrap(),
+                CellContent::Number(f64::from(count)),
+                None,
+            );
+        }
         self.after_edit();
         Ok(())
     }
@@ -964,6 +1156,39 @@ impl Sheet {
         Ok(())
     }
 
+    fn relocate_range(
+        &self,
+        range: CellRange,
+        target: Address,
+        shift: bool,
+    ) -> Result<Vec<RelocatedCell>, ParseError> {
+        self.addresses_in(range)
+            .into_iter()
+            .map(|from| self.relocate(from, range.shift_to(from, target).unwrap(), shift))
+            .collect()
+    }
+
+    fn relocate_value(&self, from: Address, to: Address) -> RelocatedCell {
+        let mut cell = self.cells[&from].clone();
+        let mut metadata = self.metadata.get(&from).cloned();
+        let mut formula = None;
+        if let Some(content @ CellContent::Formula { .. }) = &cell.content {
+            let (value, constant_error) = content.frozen();
+            cell.content = Some(value);
+            formula = constant_error;
+            if let Some(meta) = &mut metadata {
+                meta.tokens = None;
+                meta.prefix = None;
+            }
+        }
+        RelocatedCell {
+            address: to,
+            cell,
+            formula,
+            metadata,
+        }
+    }
+
     fn relocate(
         &self,
         from: Address,
@@ -1001,6 +1226,7 @@ impl Sheet {
             metadata,
         } in cells
         {
+            self.remove(address);
             self.cells.insert(address, cell);
             if let Some(formula) = formula {
                 self.formulas.insert(address, formula);
@@ -1179,6 +1405,249 @@ mod tests {
 
     fn put(sheet: &mut Sheet, name: &str, input: &str) {
         sheet.enter(address(name), input).unwrap();
+    }
+
+    #[test]
+    fn file_combine_copy_rebases_mixed_references_and_keeps_cells_under_gaps() {
+        let mut source = Sheet::default();
+        put(&mut source, "B2", "8");
+        put(&mut source, "C2", "+B2+$A$1+B$2+$B2");
+        put(&mut source, "E2", "\"Source");
+        source.set_format(address("B2"), Format::Currency(1));
+
+        let mut target = Sheet::default();
+        for (cell, entry) in [
+            ("A1", "4"),
+            ("F2", "5"),
+            ("B4", "6"),
+            ("F4", "'old"),
+            ("G4", "@NA"),
+            ("H4", "'keep"),
+            ("I4", "+1"),
+            ("J4", "+G4"),
+        ] {
+            put(&mut target, cell, entry);
+        }
+        let range = source.used_range().unwrap();
+        assert_eq!(range, CellRange::parse("B2..E2").unwrap());
+        target
+            .combine(&source, range, address("F4"), CombineMode::Copy)
+            .unwrap();
+
+        assert_eq!(value(&target, "F4"), CalcValue::Number(8.0));
+        assert_eq!(
+            target.cell(address("F4")).unwrap().format,
+            Format::Currency(1)
+        );
+        assert_eq!(
+            target
+                .cell(address("G4"))
+                .unwrap()
+                .content
+                .as_ref()
+                .unwrap()
+                .raw(),
+            "+F4+$A$1+F$2+$B4"
+        );
+        assert_eq!(value(&target, "G4"), CalcValue::Number(23.0));
+        assert_eq!(value(&target, "H4"), CalcValue::Text("keep".to_owned()));
+        assert_eq!(value(&target, "I4"), CalcValue::Text("Source".to_owned()));
+        assert!(target.formula(address("I4")).is_none());
+        assert_eq!(value(&target, "J4"), CalcValue::Number(23.0));
+
+        put(&mut target, "IV1", "10");
+        assert!(
+            target
+                .combine(&source, range, address("IV1"), CombineMode::Copy)
+                .is_err()
+        );
+        assert_eq!(value(&target, "IV1"), CalcValue::Number(10.0));
+    }
+
+    #[test]
+    fn file_combine_arithmetic_uses_numeric_sources_and_keeps_target_labels_and_formulas() {
+        let mut source = Sheet::default();
+        for (cell, entry) in [
+            ("B2", "2"),
+            ("C2", "+B2*3"),
+            ("D2", "9"),
+            ("E2", "9"),
+            ("F2", "'7"),
+            ("G2", "@NA"),
+        ] {
+            put(&mut source, cell, entry);
+        }
+        let range = CellRange::parse("B2..G2").unwrap();
+        for (mode, sign) in [(CombineMode::Add, 1.0), (CombineMode::Subtract, -1.0)] {
+            let mut target = Sheet::default();
+            for (cell, entry) in [
+                ("A1", "10"),
+                ("C1", "'keep"),
+                ("D1", "+A1"),
+                ("E1", "7"),
+                ("F1", "8"),
+            ] {
+                put(&mut target, cell, entry);
+            }
+            target.combine(&source, range, address("A1"), mode).unwrap();
+            assert_eq!(value(&target, "A1"), CalcValue::Number(10.0 + sign * 2.0));
+            assert_eq!(value(&target, "B1"), CalcValue::Number(sign * 6.0));
+            assert_eq!(value(&target, "C1"), CalcValue::Text("keep".to_owned()));
+            assert!(target.formula(address("D1")).is_some());
+            assert_eq!(value(&target, "D1"), value(&target, "A1"));
+            assert_eq!(value(&target, "E1"), CalcValue::Number(7.0));
+            assert_eq!(value(&target, "F1"), CalcValue::Number(8.0));
+        }
+    }
+
+    #[test]
+    fn file_combine_arithmetic_overflow_leaves_prior_cells_intact() {
+        let mut source = Sheet::default();
+        let mut target = Sheet::default();
+        put(&mut source, "A1", "1");
+        put(&mut target, "A1", "5");
+        put(&mut source, "B1", "1E308");
+        put(&mut target, "B1", "1E308");
+        let range = source.used_range().unwrap();
+        assert!(
+            target
+                .combine(&source, range, address("A1"), CombineMode::Add)
+                .is_err()
+        );
+        assert_eq!(value(&target, "A1"), CalcValue::Number(5.0));
+        assert_eq!(value(&target, "B1"), CalcValue::Number(1E308));
+    }
+
+    #[test]
+    fn file_xtract_formulas_rebases_the_selection_and_its_contained_names() {
+        let mut sheet = Sheet::default();
+        put(&mut sheet, "C3", "4");
+        put(&mut sheet, "C4", "5");
+        put(&mut sheet, "D3", "+C3+$A$1");
+        put(&mut sheet, "D4", "+B2");
+        put(&mut sheet, "A1", "9");
+        sheet
+            .define_name("TOTALS", CellRange::parse("C3..C4").unwrap())
+            .unwrap();
+        sheet
+            .define_name("OUTSIDE", CellRange::parse("A1").unwrap())
+            .unwrap();
+        put(&mut sheet, "E3", "@SUM(TOTALS)");
+        sheet.set_column_width(2, 17);
+        sheet.set_format(address("E4"), Format::Fixed(3));
+
+        let range = CellRange::parse("C3..E4").unwrap();
+        let mut output = sheet.xtract(range, XtractMode::Formulas).unwrap();
+        assert_eq!(output.column_width(0), 17);
+        assert_eq!(
+            output.cell(address("C2")),
+            Some(&Cell {
+                content: None,
+                format: Format::Fixed(3)
+            })
+        );
+        assert_eq!(output.named_range("TOTALS"), CellRange::parse("A1..A2"));
+        assert!(output.named_range("OUTSIDE").is_none());
+        assert_eq!(
+            output
+                .cell(address("B1"))
+                .unwrap()
+                .content
+                .as_ref()
+                .unwrap()
+                .raw(),
+            "+A1+$A$1"
+        );
+        assert_eq!(value(&output, "B1"), CalcValue::Number(8.0));
+        assert_eq!(value(&output, "B2"), CalcValue::Err);
+        assert_eq!(value(&output, "C1"), CalcValue::Number(9.0));
+        put(&mut output, "A1", "6");
+        assert_eq!(value(&output, "B1"), CalcValue::Number(12.0));
+        assert_eq!(value(&output, "C1"), CalcValue::Number(11.0));
+        assert_eq!(value(&sheet, "D3"), CalcValue::Number(13.0));
+    }
+
+    #[test]
+    fn file_xtract_values_freezes_numbers_text_and_errors_using_the_current_cache() {
+        let mut sheet = Sheet::default();
+        for (cell, entry) in [
+            ("B2", "2"),
+            ("C2", "+B2*3"),
+            ("D2", "+\"café\""),
+            ("E2", "@NA"),
+            ("F2", "+1/0"),
+        ] {
+            put(&mut sheet, cell, entry);
+        }
+        sheet.set_recalculation(Recalculation::Manual);
+        put(&mut sheet, "B2", "4");
+        let range = CellRange::parse("B2..F2").unwrap();
+        let mut output = sheet.xtract(range, XtractMode::Values).unwrap();
+        output.calculate();
+        assert_eq!(value(&output, "A1"), CalcValue::Number(4.0));
+        assert_eq!(value(&output, "B1"), CalcValue::Number(6.0));
+        assert!(output.formula(address("B1")).is_none());
+        assert_eq!(value(&output, "C1"), CalcValue::Text("café".to_owned()));
+        assert!(output.formula(address("C1")).is_none());
+        assert_eq!(value(&output, "D1"), CalcValue::Na);
+        assert_eq!(value(&output, "E1"), CalcValue::Err);
+        assert!(sheet.calculation_pending());
+    }
+
+    #[test]
+    fn data_distribution_counts_inclusive_thresholds_using_a_snapshot() {
+        let mut sheet = Sheet::default();
+        for (cell, entry) in [
+            ("A1", "-2"),
+            ("B1", "0"),
+            ("C1", "9"),
+            ("D1", "10"),
+            ("E1", "+D1+1"),
+            ("A2", "'5"),
+            ("B2", "+\"5\""),
+            ("C2", "@ERR"),
+            ("A3", "10"),
+            ("D2", "0"),
+            ("D3", "+D2+10"),
+            ("D4", "30"),
+            ("F1", "+E2+E3"),
+        ] {
+            put(&mut sheet, cell, entry);
+        }
+        // The first two output cells are also inside Values-Range.
+        let values = CellRange::parse("A1..E3").unwrap();
+        let bins = CellRange::parse("D2..D4").unwrap();
+        sheet.data_distribution(values, bins).unwrap();
+        for (cell, count) in [
+            ("E2", 3.0),
+            ("E3", 4.0),
+            ("E4", 1.0),
+            ("E5", 0.0),
+            ("F1", 7.0),
+        ] {
+            assert_eq!(value(&sheet, cell), CalcValue::Number(count));
+        }
+    }
+
+    #[test]
+    fn data_distribution_rejects_invalid_bins_without_writing_results() {
+        let mut sheet = Sheet::default();
+        put(&mut sheet, "A1", "3");
+        put(&mut sheet, "C1", "5");
+        put(&mut sheet, "C2", "5");
+        put(&mut sheet, "C3", "'invalid");
+        put(&mut sheet, "D1", "77");
+        let values = CellRange::parse("A1").unwrap();
+        for bins in ["C1..C2", "C2..C3", "C4", "C1..D1", "IV1", "C8192"] {
+            assert!(
+                sheet
+                    .data_distribution(values, CellRange::parse(bins).unwrap())
+                    .is_err(),
+                "{bins}"
+            );
+            assert_eq!(value(&sheet, "D1"), CalcValue::Number(77.0));
+            assert!(sheet.cell(address("D2")).is_none());
+        }
     }
 
     #[test]
