@@ -24,6 +24,7 @@ Run individual workflows from the repository root.
 | Macro execution, prompting, branching, and the step bound | `cargo test --test interactive worksheet_macro` |
 | Data Fill across rows and columns | `cargo test --test interactive data_fill` |
 | Data Query Extract and Find with AND and OR criteria | `cargo test --workspace data_query` |
+| Stage 4F functions, WK1 opcodes and settings, pinned titles, and F9 | `cargo test --workspace stage_4f` |
 
 ## Terminal check
 
@@ -61,8 +62,15 @@ cd fixtures
 - Put `Zone` and `Total` in A1 and B1, with records `East` and 125 in row 2, `East` and 30 in row 3, and `West` and 140 in row 4. Repeat the headers in D1 and E1, then enter `East` and `>100` in row 2 and `West` and `>=140` in row 3 of those columns. Enter `Total` in G1. In `/DQ`, set Input to `A1..B4`, Criterion to `D1..E3`, and Output to `G1`. Press `E` to extract 125 and 140 below G1. Press `F` to find row 2, Down to visit row 4, and Enter to return to Query.
 
 
+## Stage 4F terminal checks
+
+- Enter `Corner` in A1, move to B2, and type `/WTB`. Press PgDn and Tab. Row 1 and column A stay visible as the rest of the grid scrolls. Type `/WTC` to release the titles, or save and retrieve the workbook to verify that the titles persist.
+- Enter `9` in A1 and `@SQRT(A1)` in B1. Type `/WGRM` and replace A1 with `49`. B1 still displays 3 and the status line displays `CALC`. Press F9 to display 7 and clear the indicator. Type `/WGRA` to resume automatic calculation.
+
 ## Scope and evidence
 
 Stage 2E (B-P3) covers WK1 `0x0406` calculation and import, string formulas and their stored results, and formatted `/Print File` output. Unsupported formulas retain their raw tokens and cached values through save. Print replay covers CP437 and CRLF output, alignment, pagination, print settings, existing-file handling, filename scope, and preservation of an existing report when rendering fails. Stage 3E adds sheet names, label macros, Data Fill, and Data Query for the DOS Release 2.3 target. Unit tests and headless replays cover these workflows using synthetic inputs. Hardware output, later workbook formats, and execution of `/Graph` and `/System` remain outside scope. [WK1 record and opcode profile](specs/wk1.md) · [Print File limits](README.md#compatibility-and-limits)
+
+Stage 4F adds the documented formula families, pinned titles, and manual recalculation for the DOS Release 2.3 target. Tests use synthetic inputs and the shared terminal replay. Formula and menu behavior has comparison evidence from the published Release 3 manual. WK1 opcodes and worksheet settings have comparison evidence from public format references and reader code. Native DOS Release 2.3 execution and interchange for Stage 4F remain unverified. [WK1 profile](specs/wk1.md) · [Lotus 1-2-3 Release 3 Reference Manual](https://archive.org/details/lotus-1-2-3-release-3-reference-manual-1989)
 
 The on-disk layout tests use synthetic inputs and public format references. Selected numeric WK1 formula cache cases have reference comparisons for the DOS Release 2.x profile. Stage 2E and Stage 3E workflows have implementation-only evidence from replay. The Stage 3E NAME payload and absolute RPN coordinates have public reader comparison evidence. Native Release 2.3 execution and round-trip interchange for these workflows remain unverified. The published Release 3 reference describes the string functions, string concatenation, and formatted print settings used for comparison. [Lotus 1-2-3 Release 3 Reference Manual](https://archive.org/details/lotus-1-2-3-release-3-reference-manual-1989) · [Foundation conformance and CI plan](https://github.com/heritageware/foundation/blob/main/CONFORMANCE.md)

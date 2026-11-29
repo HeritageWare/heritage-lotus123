@@ -3,6 +3,7 @@
 use std::ffi::OsStr;
 use std::fs;
 use std::io;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 
 use heritage_dos_console::{
@@ -14,7 +15,7 @@ use crate::print::{Margin, PrintFile, PrintSettings};
 use crate::query::Query;
 use crate::sheet::{
     Address, COLUMNS, CellContent, CellRange, Format, MAX_DECIMALS, MAX_WIDTH, ROWS as SHEET_ROWS,
-    Sheet, range_name,
+    Recalculation, Sheet, WorksheetTitles, range_name,
 };
 
 mod worksheet_macro;
@@ -58,7 +59,7 @@ pub struct Session {
 
 impl Session {
     pub fn new(sheet: Sheet, file: Option<PathBuf>) -> Self {
-        Self {
+        let mut session = Self {
             sheet,
             file,
             pending_save: None,
@@ -77,7 +78,9 @@ impl Session {
             print: PrintSettings::default(),
             print_file: None,
             done: false,
-        }
+        };
+        session.navigate(KeyCode::Home);
+        session
     }
 
     pub fn run(&mut self, backend: &mut impl ConsoleBackend) -> io::Result<()> {
@@ -164,8 +167,11 @@ impl Session {
                 ));
             }
             F(9) => {
+                self.modified |= self.sheet.calculation_pending();
                 self.sheet.calculate();
-                self.notice = "CALC".to_owned();
+                if self.sheet.recalculation() == Recalculation::Automatic {
+                    self.notice = "CALC".to_owned();
+                }
             }
             Esc => self.range_anchor = None,
             Delete => {
@@ -206,18 +212,20 @@ impl Session {
             Left => col = col.saturating_sub(1),
             Right => col = (col + 1).min(COLUMNS - 1),
             Home => {
-                col = 0;
-                row = 0;
-                self.left = 0;
-                self.top = 0;
+                col = self.sheet.titles.columns.end;
+                row = self.sheet.titles.rows.end;
+                self.left = col;
+                self.top = row;
             }
             PageUp => {
-                row = row.saturating_sub(VISIBLE_ROWS);
-                self.top = self.top.saturating_sub(VISIBLE_ROWS);
+                let page = self.scrollable_rows();
+                row = row.saturating_sub(page);
+                self.top = self.top.saturating_sub(page);
             }
             PageDown => {
-                row = (row + VISIBLE_ROWS).min(SHEET_ROWS - 1);
-                self.top = (self.top + VISIBLE_ROWS).min(SHEET_ROWS - VISIBLE_ROWS);
+                let page = self.scrollable_rows();
+                row = (row + page).min(SHEET_ROWS - 1);
+                self.top = (self.top + page).min(SHEET_ROWS - page);
             }
             Tab => {
                 if let Some((last, _, _)) = self.visible_columns().last()
@@ -228,14 +236,17 @@ impl Session {
                 }
             }
             BackTab => {
-                let mut width = 0;
-                while self.left > 0 {
-                    let next = usize::from(self.sheet.column_width(self.left - 1));
+                let mut width = self.title_width();
+                while let Some(previous) = (0..self.left)
+                    .rev()
+                    .find(|col| !self.sheet.titles.columns.contains(col))
+                {
+                    let next = usize::from(self.sheet.column_width(previous));
                     if width + next > GRID_WIDTH {
                         break;
                     }
                     width += next;
-                    self.left -= 1;
+                    self.left = previous;
                 }
                 col = self.left;
             }
@@ -246,28 +257,105 @@ impl Session {
 
     fn select(&mut self, address: Address) {
         self.address = address;
-        self.left = self.left.min(address.col());
-        let width = (self.left..=address.col())
-            .map(|col| usize::from(self.sheet.column_width(col)))
-            .sum::<usize>();
-        let mut width = width;
-        while width > GRID_WIDTH {
-            width -= usize::from(self.sheet.column_width(self.left));
-            self.left += 1;
+        let col = address.col();
+        let selected_width = if self.sheet.titles.columns.contains(&col) {
+            0
+        } else {
+            usize::from(self.sheet.column_width(col))
+        };
+        if self.title_width() + selected_width > GRID_WIDTH {
+            self.sheet.titles.columns = 0..0;
         }
-        self.top = self.top.clamp(
-            (address.row() + 1).saturating_sub(VISIBLE_ROWS),
-            address.row(),
-        );
+        if self.sheet.titles.rows.len() >= usize::from(VISIBLE_ROWS) {
+            self.sheet.titles.rows = 0..0;
+        }
+        if !self.sheet.titles.columns.contains(&col) {
+            self.left = self.left.min(col);
+            let mut width = self.title_width();
+            for visible in (self.left..=col)
+                .rev()
+                .filter(|col| !self.sheet.titles.columns.contains(col))
+            {
+                width += usize::from(self.sheet.column_width(visible));
+                if width > GRID_WIDTH {
+                    self.left = visible + 1;
+                    break;
+                }
+            }
+        }
+        let row = address.row();
+        if !self.sheet.titles.rows.contains(&row) {
+            let earliest = (0..=row)
+                .rev()
+                .filter(|row| !self.sheet.titles.rows.contains(row))
+                .nth(usize::from(self.scrollable_rows() - 1))
+                .unwrap_or(0);
+            self.top = self.top.clamp(earliest, row);
+        }
+        if self.sheet.titles.columns.contains(&self.left) {
+            self.left = self.sheet.titles.columns.end;
+        }
+        if self.sheet.titles.rows.contains(&self.top) {
+            self.top = self.sheet.titles.rows.end;
+        }
+    }
+
+    fn scrollable_rows(&self) -> u16 {
+        VISIBLE_ROWS - self.sheet.titles.rows.len() as u16
+    }
+
+    fn title_width(&self) -> usize {
+        self.sheet
+            .titles
+            .columns
+            .clone()
+            .map(|col| usize::from(self.sheet.column_width(col)))
+            .sum()
+    }
+
+    fn visible_rows(&self) -> impl Iterator<Item = u16> {
+        title_and_scroll(&self.sheet.titles.rows, self.top, SHEET_ROWS)
+            .take(usize::from(VISIBLE_ROWS))
     }
 
     fn visible_columns(&self) -> impl Iterator<Item = (u16, usize, usize)> {
-        (self.left..COLUMNS).scan(GUTTER, |left, col| {
-            let width = usize::from(self.sheet.column_width(col));
-            let start = *left;
-            *left += width;
-            (*left <= COLS).then_some((col, start, width))
-        })
+        title_and_scroll(&self.sheet.titles.columns, self.left, COLUMNS).scan(
+            GUTTER,
+            |left, col| {
+                let width = usize::from(self.sheet.column_width(col));
+                let start = *left;
+                *left += width;
+                (*left <= COLS).then_some((col, start, width))
+            },
+        )
+    }
+
+    fn set_titles(&mut self, command: TitleCommand) {
+        let old = &self.sheet.titles;
+        let rows = title_range(&old.rows, self.top, self.address.row());
+        let columns = title_range(&old.columns, self.left, self.address.col());
+        let titles = match command {
+            TitleCommand::Both => WorksheetTitles { rows, columns },
+            TitleCommand::Horizontal => WorksheetTitles {
+                rows,
+                ..WorksheetTitles::default()
+            },
+            TitleCommand::Vertical => WorksheetTitles {
+                columns,
+                ..WorksheetTitles::default()
+            },
+            TitleCommand::Clear => WorksheetTitles::default(),
+        };
+        if self.top == old.rows.end && titles.rows.is_empty() {
+            self.top = old.rows.start;
+        }
+        if self.left == old.columns.end && titles.columns.is_empty() {
+            self.left = old.columns.start;
+        }
+        self.modified |= *old != titles;
+        self.sheet.titles = titles;
+        self.select(self.address);
+        self.close_menu();
     }
 
     fn menu_key(&mut self, code: KeyCode) {
@@ -321,6 +409,12 @@ impl Session {
             Action::EraseRange => {
                 self.sheet.erase_range(self.active_range());
                 self.finish_change();
+            }
+            Action::Titles(command) => self.set_titles(command),
+            Action::Recalculation(mode) => {
+                self.modified |= self.sheet.recalculation() != mode;
+                self.sheet.set_recalculation(mode);
+                self.close_menu();
             }
             Action::EraseSheet => {
                 self.sheet.erase_all();
@@ -1002,14 +1096,8 @@ impl Session {
         screen.clear_region(HEADING, 0, HEADING, COLS - 1, HEADER);
         screen.clear_region(FIRST_ROW, 0, STATUS - 1, GUTTER - 1, HEADER);
 
-        for offset in 0..VISIBLE_ROWS {
-            let row = self.top + offset;
-            screen.write_str(
-                FIRST_ROW + usize::from(offset),
-                0,
-                &format!("{:>4}", row + 1),
-                HEADER,
-            );
+        for (offset, row) in self.visible_rows().enumerate() {
+            screen.write_str(FIRST_ROW + offset, 0, &format!("{:>4}", row + 1), HEADER);
         }
 
         let selection = match &self.mode {
@@ -1032,9 +1120,9 @@ impl Session {
                 &heading,
                 HEADER,
             );
-            for offset in 0..VISIBLE_ROWS {
-                let address = Address::new(col, self.top + offset).unwrap();
-                let row = FIRST_ROW + usize::from(offset);
+            for (offset, row) in self.visible_rows().enumerate() {
+                let address = Address::new(col, row).unwrap();
+                let row = FIRST_ROW + offset;
                 let attr = if selection.contains(address) {
                     screen.clear_region(row, start, row, start + width - 1, SELECTED);
                     if address == self.address {
@@ -1057,19 +1145,44 @@ impl Session {
         screen.clear_region(STATUS, 0, STATUS, COLS - 1, HEADER);
         let name = self.file.as_deref().map_or("Untitled".into(), filename);
         let message = self.error.as_deref().unwrap_or(&self.notice);
-        let circular = if self.sheet.is_circular() {
-            "  CIRC"
-        } else {
-            ""
-        };
+        let mut status = String::new();
+        if self.sheet.is_circular() {
+            status.push_str("  CIRC");
+        }
+        if self.sheet.calculation_pending() {
+            status.push_str("  CALC");
+        }
         if message.is_empty() {
-            let name = name.chars().take(COLS - circular.len()).collect::<String>();
-            screen.write_str(STATUS, 0, &format!("{name}{circular}"), HEADER);
+            let name = name.chars().take(COLS - status.len()).collect::<String>();
+            screen.write_str(STATUS, 0, &format!("{name}{status}"), HEADER);
         } else {
             let name = name.chars().take(23).collect::<String>();
-            screen.write_str(STATUS, 0, &format!("{name}{circular}  {message}"), HEADER);
+            screen.write_str(STATUS, 0, &format!("{name}{status}  {message}"), HEADER);
         }
     }
+}
+
+#[derive(Clone, Copy)]
+enum TitleCommand {
+    Both,
+    Horizontal,
+    Vertical,
+    Clear,
+}
+
+fn title_range(current: &Range<u16>, start: u16, end: u16) -> Range<u16> {
+    let start = if current.contains(&end) || start == current.end {
+        current.start
+    } else {
+        start
+    };
+    if start < end { start..end } else { 0..0 }
+}
+
+fn title_and_scroll(titles: &Range<u16>, start: u16, end: u16) -> impl Iterator<Item = u16> {
+    titles
+        .clone()
+        .chain((start..end).filter(|index| !titles.contains(index)))
 }
 
 fn filename(path: &Path) -> std::borrow::Cow<'_, str> {
@@ -1440,6 +1553,8 @@ enum Action {
     Files(bool),
     EraseRange,
     EraseSheet,
+    Titles(TitleCommand),
+    Recalculation(Recalculation),
     FormatGeneral,
     AlignLabel(char),
     Replace,
@@ -1513,7 +1628,7 @@ impl MenuCursor {
 const ROOT: &[MenuItem] = &[
     MenuItem::new(
         "Worksheet",
-        "Column  Global  Erase",
+        "Column  Global  Erase  Titles",
         Action::Submenu(WORKSHEET),
     ),
     MenuItem::new("Range", "Erase  Format  Label", Action::Submenu(RANGE)),
@@ -1563,12 +1678,30 @@ const WORKSHEET: &[MenuItem] = &[
     ),
     MenuItem::new(
         "Global",
-        "Column-Width",
-        Action::Submenu(&[MenuItem::new(
-            "Column-Width",
-            "Set the width of all columns.",
-            Action::Prompt(Prompt::Width { global: true }),
-        )]),
+        "Column-Width  Recalculation",
+        Action::Submenu(&[
+            MenuItem::new(
+                "Column-Width",
+                "Set the width of all columns.",
+                Action::Prompt(Prompt::Width { global: true }),
+            ),
+            MenuItem::new(
+                "Recalculation",
+                "Automatic  Manual",
+                Action::Submenu(&[
+                    MenuItem::new(
+                        "Automatic",
+                        "Recalculate formulas after edits.",
+                        Action::Recalculation(Recalculation::Automatic),
+                    ),
+                    MenuItem::new(
+                        "Manual",
+                        "Recalculate formulas when you press F9.",
+                        Action::Recalculation(Recalculation::Manual),
+                    ),
+                ]),
+            ),
+        ]),
     ),
     MenuItem::new(
         "Erase",
@@ -1579,6 +1712,32 @@ const WORKSHEET: &[MenuItem] = &[
                 "Yes",
                 "Erase all cells and reset the worksheet.",
                 Action::EraseSheet,
+            ),
+        ]),
+    ),
+    MenuItem::new(
+        "Titles",
+        "Both  Horizontal  Vertical  Clear",
+        Action::Submenu(&[
+            MenuItem::new(
+                "Both",
+                "Keep rows above and columns to the left visible.",
+                Action::Titles(TitleCommand::Both),
+            ),
+            MenuItem::new(
+                "Horizontal",
+                "Keep rows above the cell pointer visible.",
+                Action::Titles(TitleCommand::Horizontal),
+            ),
+            MenuItem::new(
+                "Vertical",
+                "Keep columns to the left of the cell pointer visible.",
+                Action::Titles(TitleCommand::Vertical),
+            ),
+            MenuItem::new(
+                "Clear",
+                "Release worksheet titles.",
+                Action::Titles(TitleCommand::Clear),
             ),
         ]),
     ),

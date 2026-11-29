@@ -950,3 +950,112 @@ fn data_query_extracts_selected_columns_and_find_steps_through_and_or_matches() 
     let lines = workspace.run(&format!("{sheet}F\nESC\nQ"), None);
     assert!(lines[0].ends_with("READY"));
 }
+
+#[test]
+fn stage_4f_worksheet_titles_pin_both_axes_until_cleared() {
+    let workspace = Workspace::new();
+    let session = concat!(
+        "TEXT:Corner\nRIGHT\nTEXT:Header\nDOWN\nLEFT\nTEXT:Row\nRIGHT\n",
+        "TEXT:/wtb\nPGDN\nTAB",
+    );
+    let pinned = workspace.run(session, None);
+    assert!(pinned[0].starts_with("I21:"));
+    assert_eq!(&pinned[4][..4], "   1");
+    assert!(pinned[4][5..14].starts_with("Corner"));
+    assert_eq!(&pinned[5][..4], "  21");
+    assert_eq!(pinned[3][5..14].trim(), "A");
+    assert_eq!(pinned[3][14..23].trim(), "I");
+
+    let cleared = workspace.run(&format!("{session}\nTEXT:/wtc"), None);
+    assert_eq!(&cleared[4][..4], "  21");
+    assert_eq!(cleared[3][5..14].trim(), "I");
+}
+
+#[test]
+fn stage_4f_worksheet_titles_support_each_axis_and_retrieve() {
+    let workspace = Workspace::new();
+    let horizontal = workspace.run("DOWN\nRIGHT\nTEXT:/wth\nPGDN\nTAB", None);
+    assert_eq!(&horizontal[4][..4], "   1");
+    assert_eq!(horizontal[3][5..14].trim(), "I");
+
+    let vertical = workspace.run("DOWN\nRIGHT\nTEXT:/wtv\nPGDN\nTAB", None);
+    assert_eq!(&vertical[4][..4], "  21");
+    assert_eq!(vertical[3][5..14].trim(), "A");
+
+    workspace.run(
+        concat!(
+            "TAB\nPGDN\nRIGHT\nDOWN\nTEXT:/wtb\n",
+            "TEXT:/fs\nTEXT:titles\nENTER"
+        ),
+        None,
+    );
+    let retrieved = workspace.run("PGDN\nTAB", Some("titles.wk1"));
+    assert_eq!(&retrieved[4][..4], "  21");
+    assert_eq!(&retrieved[5][..4], "  41");
+    assert_eq!(retrieved[3][5..14].trim(), "I");
+    assert_eq!(retrieved[3][14..23].trim(), "Q");
+}
+
+#[test]
+fn stage_4f_manual_recalculation_holds_results_until_f9_or_automatic() {
+    let workspace = Workspace::new();
+    let session = concat!(
+        "TEXT:9\nRIGHT\nTEXT:@SQRT(A1)\nENTER\nTEXT:/wgrm\n",
+        "LEFT\nTEXT:49\nENTER\nRIGHT",
+    );
+    let pending = workspace.run(session, None);
+    assert_eq!(pending[4][14..23].trim(), "3");
+    assert_eq!(pending[24].trim_end(), "Untitled  CALC");
+
+    let calculated = workspace.run(&format!("{session}\nF9"), None);
+    assert_eq!(calculated[4][14..23].trim(), "7");
+    assert_eq!(calculated[24].trim_end(), "Untitled");
+
+    let automatic = workspace.run(
+        &format!("{session}\nTEXT:/wgra\nLEFT\nTEXT:81\nENTER"),
+        None,
+    );
+    assert_eq!(automatic[4][14..23].trim(), "9");
+    assert_eq!(automatic[24].trim_end(), "Untitled");
+
+    workspace.run(&format!("{session}\nTEXT:/fs\nTEXT:manual\nENTER"), None);
+    let retrieved = workspace.run("TEXT:81\nENTER\nRIGHT", Some("manual.wk1"));
+    assert_eq!(retrieved[4][14..23].trim(), "3");
+    assert_eq!(retrieved[24].trim_end(), "manual.wk1  CALC");
+    let calculated = workspace.run("F9", Some("manual.wk1"));
+    assert_eq!(calculated[4][14..23].trim(), "7");
+    assert_eq!(calculated[24].trim_end(), "manual.wk1");
+}
+
+#[test]
+fn stage_4f_wk1_lookup_and_date_formulas_remain_live_after_retrieve() {
+    let workspace = Workspace::new();
+    let saved = workspace.run(
+        concat!(
+            "TEXT:10\nDOWN\nTEXT:20\nRIGHT\nTEXT:@DATE(0,2,29)\nUP\n",
+            "TEXT:@DATEVALUE(\"28-Feb-00\")\nRIGHT\n",
+            "TEXT:@DAY(@VLOOKUP(20,A1..B2,1))\nENTER\n",
+            "TEXT:/fs\nTEXT:functions\nENTER",
+        ),
+        None,
+    );
+    assert_eq!(saved[4][23..32].trim(), "29");
+    let bytes = fs::read(workspace.0.join("functions.wk1")).unwrap();
+    let worksheet = Worksheet::parse(&bytes).unwrap();
+    let formula = worksheet
+        .cells()
+        .iter()
+        .find(|cell| cell.column == 2 && cell.row == 0)
+        .unwrap();
+    assert!(matches!(
+        formula.value,
+        Value::Formula { tokens, .. } if tokens.ends_with(&[0x55, 0x3c, 0x03])
+    ));
+
+    let edited = workspace.run(
+        "DOWN\nRIGHT\nTEXT:@DATE(0,3,1)\nENTER\nUP\nRIGHT",
+        Some("functions.wk1"),
+    );
+    assert!(edited[0].contains("@DAY(@VLOOKUP(20,A1..B2,1))"));
+    assert_eq!(edited[4][23..32].trim(), "1");
+}

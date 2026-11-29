@@ -5,16 +5,23 @@ use std::error::Error as StdError;
 use std::fmt;
 use std::fs::File;
 use std::io::{Read, Write};
+use std::ops::Range;
 use std::path::Path;
 
 use heritage_dos_console::{CodePage, decode_byte, encode_char};
 
 use crate::formula::{CalcValue, ParseError};
-use crate::sheet::{Address, CellRange, DEFAULT_WIDTH, NAME_BYTES, Names, Sheet, range_name};
+use crate::sheet::{
+    Address, COLUMNS, CellRange, DEFAULT_WIDTH, Format, NAME_BYTES, Names, ROWS, Recalculation,
+    Sheet, WorksheetTitles, range_name,
+};
 
 const BOF: u16 = 0x0000;
 const EOF: u16 = 0x0001;
+const CALCMODE: u16 = 0x0002;
 const DIMENSIONS: u16 = 0x0006;
+const WINDOW1: u16 = 0x0007;
+const WINDOW1_BYTES: usize = 31;
 const COLW1: u16 = 0x0008;
 const NAME: u16 = 0x000B;
 const BLANK: u16 = 0x000C;
@@ -149,6 +156,8 @@ pub struct Worksheet<'a> {
     pub(crate) names: Names,
     pub(crate) widths: BTreeMap<u16, u8>,
     pub(crate) blank_formats: BTreeMap<Address, u8>,
+    pub(crate) recalculation: Recalculation,
+    pub(crate) titles: WorksheetTitles,
 }
 
 impl<'a> Worksheet<'a> {
@@ -173,6 +182,8 @@ impl<'a> Worksheet<'a> {
             names: Names::new(),
             widths: BTreeMap::new(),
             blank_formats: BTreeMap::new(),
+            recalculation: Recalculation::Automatic,
+            titles: WorksheetTitles::default(),
         };
         let mut previous_formula = None;
         while !rest.is_empty() {
@@ -201,6 +212,11 @@ impl<'a> Worksheet<'a> {
                     // Keep the inspection counts restricted to its original cell profile.
                     sheet.skipped += 1;
                     match (tag, payload) {
+                        (CALCMODE, [0]) => sheet.recalculation = Recalculation::Manual,
+                        (CALCMODE, [0xff]) => sheet.recalculation = Recalculation::Automatic,
+                        (WINDOW1, _) if payload.len() == WINDOW1_BYTES => {
+                            sheet.titles = window_titles(payload);
+                        }
                         (STRING | STRING_WK1, [_, cl, ch, rl, rh, bytes @ .., 0]) => {
                             if let Some(index) = preceding_formula {
                                 let formula = &sheet.cells[index];
@@ -259,6 +275,46 @@ impl<'a> Worksheet<'a> {
     pub fn formula_text(&self, cell_index: usize) -> Option<&'a [u8]> {
         self.formula_strings.get(&cell_index).copied()
     }
+}
+
+fn window_titles(payload: &[u8]) -> WorksheetTitles {
+    let word = |index| u16::from_le_bytes([payload[index], payload[index + 1]]);
+    fn title_range(start: u16, count: u16, limit: u16) -> Range<u16> {
+        match start.checked_add(count) {
+            Some(end) if count > 0 && end < limit => start..end,
+            _ => 0..0,
+        }
+    }
+
+    WorksheetTitles {
+        columns: title_range(word(20), word(16), COLUMNS),
+        rows: title_range(word(22), word(18), ROWS),
+    }
+}
+
+fn encode_window(titles: &WorksheetTitles) -> [u8; WINDOW1_BYTES] {
+    let mut payload = [0; WINDOW1_BYTES];
+    let mut word = |index: usize, value: u16| {
+        payload[index..index + 2].copy_from_slice(&value.to_le_bytes());
+    };
+    let columns = heritage_dos_console::COLS as u16;
+    let visible_rows = heritage_dos_console::ROWS as u16 - 5;
+    word(0, titles.columns.end);
+    word(2, titles.rows.end);
+    word(6, u16::from(DEFAULT_WIDTH));
+    word(8, (columns - 5) / u16::from(DEFAULT_WIDTH));
+    word(10, visible_rows);
+    word(12, titles.columns.end);
+    word(14, titles.rows.end);
+    word(16, titles.columns.len() as u16);
+    word(18, titles.rows.len() as u16);
+    word(20, titles.columns.start);
+    word(22, titles.rows.start);
+    word(24, 4);
+    word(26, 4);
+    word(28, columns);
+    payload[4] = Format::General.to_wk1(false);
+    payload
 }
 
 fn named_range(payload: &[u8]) -> Option<(String, CellRange)> {
@@ -376,10 +432,13 @@ pub(crate) fn write_file(
 }
 
 fn encode(sheet: &Sheet) -> Result<Vec<u8>, Box<dyn StdError>> {
-    use crate::sheet::{COLUMNS, CellContent};
+    use crate::sheet::CellContent;
 
     let mut output = Encoder::default();
     output.record(BOF, &VERSION.to_le_bytes())?;
+    if sheet.recalculation() == Recalculation::Manual {
+        output.record(CALCMODE, &[0])?;
+    }
     let mut dimensions = [0xffff; 4];
     if let Some((first, _)) = sheet.cells().next() {
         dimensions = [first.col(), first.row(), first.col(), first.row()];
@@ -390,6 +449,9 @@ fn encode(sheet: &Sheet) -> Result<Vec<u8>, Box<dyn StdError>> {
         }
     }
     output.record(DIMENSIONS, &dimensions.map(u16::to_le_bytes).concat())?;
+    if sheet.titles != WorksheetTitles::default() {
+        output.record(WINDOW1, &encode_window(&sheet.titles))?;
+    }
 
     for column in 0..COLUMNS {
         let width = sheet.column_width(column);
@@ -506,6 +568,62 @@ impl Encoder {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stage_4f_wk1_preserves_title_coordinates_and_manual_caches() {
+        let a1 = Address::parse("A1").unwrap();
+        let b1 = Address::parse("B1").unwrap();
+        let mut sheet = Sheet::default();
+        sheet.enter(a1, "9").unwrap();
+        sheet.enter(b1, "@SQRT(A1)").unwrap();
+        sheet.set_recalculation(Recalculation::Manual);
+        sheet.enter(a1, "49").unwrap();
+        sheet.titles = WorksheetTitles {
+            columns: 2..5,
+            rows: 20..24,
+        };
+        let bytes = encode(&sheet).unwrap();
+        let (tag, payload, rest) = record(&bytes[6..], 6).unwrap();
+        assert_eq!((tag, payload), (CALCMODE, &[0][..]));
+        let (_, _, rest) = record(rest, 11).unwrap();
+        let (tag, payload, _) = record(rest, 23).unwrap();
+        assert_eq!(tag, WINDOW1);
+        assert_eq!(payload.len(), 31);
+        assert_eq!(&payload[16..24], &[3, 0, 4, 0, 2, 0, 20, 0]);
+
+        let parsed = Worksheet::parse(&bytes).unwrap();
+        let mut loaded = Sheet::from_wk1(&parsed);
+        assert_eq!(loaded.titles, sheet.titles);
+        assert_eq!(loaded.recalculation(), Recalculation::Manual);
+        assert_eq!(
+            loaded.cell(b1).unwrap().content,
+            Some(crate::sheet::CellContent::Formula {
+                source: "@SQRT(A1)".to_owned(),
+                cached: CalcValue::Number(3.0),
+            })
+        );
+        loaded.calculate();
+        assert_eq!(loaded.evaluate("B1").unwrap(), CalcValue::Number(7.0));
+    }
+
+    #[test]
+    fn stage_4f_wk1_validates_workbook_settings() {
+        let mut output = Encoder::default();
+        output.record(BOF, &VERSION.to_le_bytes()).unwrap();
+        output.record(CALCMODE, &[0]).unwrap();
+        output.record(CALCMODE, &[1]).unwrap();
+        output.record(CALCMODE, &[0xff]).unwrap();
+        let mut window = [0; WINDOW1_BYTES];
+        window[16..24].copy_from_slice(&[2, 0, 3, 0, 255, 255, 17, 0]);
+        output.record(WINDOW1, &window).unwrap();
+        output.record(WINDOW1, &window[..22]).unwrap();
+        output.record(EOF, &[]).unwrap();
+        let parsed = Worksheet::parse(&output.bytes).unwrap();
+        assert_eq!(parsed.recalculation, Recalculation::Automatic);
+        assert_eq!(parsed.titles.columns, 0..0);
+        assert_eq!(parsed.titles.rows, 17..20);
+        assert_eq!(parsed.skipped_count(), 5);
+    }
 
     #[test]
     fn wk1_name_records_keep_the_last_valid_definition_and_remain_skipped_in_inspection() {

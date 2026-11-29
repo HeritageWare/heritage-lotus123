@@ -6,7 +6,7 @@ use heritage_dos_console::{CodePage, decode_byte};
 
 use super::{
     Aggregate, Argument, Binary, CalcValue, Expr, Formula, MAX_SOURCE_BYTES, MAX_TOKENS,
-    ParseError, Reference, SIGN_PRECEDENCE, TEXT_FUNCTIONS, Unary,
+    ParseError, RANGE_FUNCTIONS, Reference, SCALAR_FUNCTIONS, SIGN_PRECEDENCE, Unary,
 };
 use crate::sheet::{Address, COLUMNS, CellRange, Names, ROWS};
 use crate::wk1::{encode_text, small_integer};
@@ -27,14 +27,16 @@ const ABS: u8 = 0x21;
 const INT: u8 = 0x22;
 const IF: u8 = 0x3b;
 const ROUND: u8 = 0x3f;
-const AGGREGATES: [(Aggregate, &str); 5] = [
-    (Aggregate::Sum, "@SUM"),
-    (Aggregate::Avg, "@AVG"),
-    (Aggregate::Count, "@COUNT"),
-    (Aggregate::Min, "@MIN"),
-    (Aggregate::Max, "@MAX"),
+const CHOOSE: u8 = 0x30;
+const AGGREGATES: &[(Aggregate, &str, u8)] = &[
+    (Aggregate::Sum, "@SUM", 0x50),
+    (Aggregate::Avg, "@AVG", 0x51),
+    (Aggregate::Count, "@COUNT", 0x52),
+    (Aggregate::Min, "@MIN", 0x53),
+    (Aggregate::Max, "@MAX", 0x54),
+    (Aggregate::Var, "@VAR", 0x57),
+    (Aggregate::Std, "@STD", 0x58),
 ];
-const FIRST_AGGREGATE: u8 = 0x50;
 
 const OPERATORS: [(Binary, &str); 11] = [
     (Binary::Add, "+"),
@@ -214,12 +216,25 @@ impl Decoder<'_> {
                 INT => self.function("@INT", 1)?,
                 IF => self.function("@IF", 3)?,
                 ROUND => self.function("@ROUND", 2)?,
-                FIRST_AGGREGATE..=0x54 => {
+                CHOOSE => {
                     let [count] = self.read()?;
-                    self.function(AGGREGATES[usize::from(opcode - FIRST_AGGREGATE)].1, count)?
+                    self.function("@CHOOSE", count)?
+                }
+                0x50..=0x54 | 0x57 | 0x58 => {
+                    let [count] = self.read()?;
+                    let (_, name, _) = AGGREGATES
+                        .iter()
+                        .find(|&&(_, _, code)| code == opcode)
+                        .ok_or(ParseError)?;
+                    self.function(name, count)?
+                }
+                _ if let Some(&(function, name, _)) =
+                    RANGE_FUNCTIONS.iter().find(|&&(_, _, code)| code == opcode) =>
+                {
+                    self.function(name, function.arity())?
                 }
                 _ => {
-                    let function = TEXT_FUNCTIONS
+                    let function = SCALAR_FUNCTIONS
                         .iter()
                         .find(|function| function.opcode == opcode)
                         .ok_or(ParseError)?;
@@ -277,7 +292,7 @@ impl Decoder<'_> {
 
     fn function(&mut self, name: &str, count: u8) -> Result<Infix, ParseError> {
         if count == 0 {
-            return Err(ParseError);
+            return Ok(Infix::atom(name.to_owned()));
         }
         let start = self
             .stack
@@ -371,39 +386,66 @@ fn emit(expr: &Expr, origin: Address, names: &Names, out: &mut Vec<u8>) -> Resul
             emit(no, origin, names, out)?;
             out.push(IF);
         }
-        Expr::TextFunction(function, args) => {
+        Expr::ScalarFunction(function, args) => {
             for arg in args {
                 emit(arg, origin, names, out)?;
             }
             out.push(function.opcode);
         }
-        Expr::Aggregate(function, args) => {
+        Expr::Choose(args) => {
             for arg in args {
-                match arg {
-                    Argument::Scalar(expr) => match expr.ungrouped() {
-                        Expr::Name(name) => emit_name(name, origin, names, out, true),
-                        _ => emit(expr, origin, names, out)?,
-                    },
-                    Argument::Cells(first, last) => {
-                        out.push(RANGE);
-                        emit_reference(*first, origin, out);
-                        emit_reference(*last, origin, out);
-                    }
-                    Argument::InvalidRange => {
-                        // A single error argument preserves the result of an invalid range.
-                        out.push(ERR);
-                    }
+                emit(arg, origin, names, out)?;
+            }
+            out.extend([CHOOSE, u8::try_from(args.len()).map_err(|_| ParseError)?]);
+        }
+        Expr::RangeFunction(function, args) => {
+            for (index, arg) in args.iter().enumerate() {
+                if index == usize::from(function.range_arg()) {
+                    emit_argument(arg, origin, names, out)?;
+                } else {
+                    let Argument::Scalar(expr) = arg else {
+                        unreachable!()
+                    };
+                    emit(expr, origin, names, out)?;
                 }
             }
-            let index = AGGREGATES
+            let (_, _, opcode) = RANGE_FUNCTIONS
                 .iter()
-                .position(|(candidate, _)| candidate == function)
+                .find(|(candidate, _, _)| candidate == function)
                 .unwrap();
-            out.extend([
-                FIRST_AGGREGATE + index as u8,
-                u8::try_from(args.len()).map_err(|_| ParseError)?,
-            ]);
+            out.push(*opcode);
         }
+        Expr::Aggregate(function, args) => {
+            for arg in args {
+                emit_argument(arg, origin, names, out)?;
+            }
+            let (_, _, opcode) = AGGREGATES
+                .iter()
+                .find(|(candidate, _, _)| candidate == function)
+                .unwrap();
+            out.extend([*opcode, u8::try_from(args.len()).map_err(|_| ParseError)?]);
+        }
+    }
+    Ok(())
+}
+
+fn emit_argument(
+    arg: &Argument,
+    origin: Address,
+    names: &Names,
+    out: &mut Vec<u8>,
+) -> Result<(), ParseError> {
+    match arg {
+        Argument::Scalar(expr) => match expr.ungrouped() {
+            Expr::Name(name) => emit_name(name, origin, names, out, true),
+            _ => emit(expr, origin, names, out)?,
+        },
+        Argument::Cells(first, last) => {
+            out.push(RANGE);
+            emit_reference(*first, origin, out);
+            emit_reference(*last, origin, out);
+        }
+        Argument::InvalidRange => out.push(ERR),
     }
     Ok(())
 }
@@ -571,6 +613,63 @@ mod tests {
                 Formula::from_wk1(tokens, origin(), &NamedReferences::default()).is_err(),
                 "{tokens:?}"
             );
+        }
+    }
+
+    #[test]
+    fn wk1_rpn_stage_4f_function_opcodes_and_arities() {
+        for (source, suffix) in [
+            ("@SQRT(A1)", &[0x23, END][..]),
+            ("@LOG(A1)", &[0x24, END]),
+            ("@LN(A1)", &[0x25, END]),
+            ("@PI", &[0x26, END]),
+            ("@SIN(A1)", &[0x27, END]),
+            ("@COS(A1)", &[0x28, END]),
+            ("@TAN(A1)", &[0x29, END]),
+            ("@EXP(A1)", &[0x2e, END]),
+            ("@MOD(A1,7)", &[0x2f, END]),
+            ("@CHOOSE(A1,1,2)", &[0x30, 3, END]),
+            ("@ISNA(A1)", &[0x31, END]),
+            ("@ISERR(A1)", &[0x32, END]),
+            ("@FALSE", &[0x33, END]),
+            ("@TRUE", &[0x34, END]),
+            ("@RAND", &[0x35, END]),
+            ("@DATE(0,2,29)", &[0x36, END]),
+            ("@NOW", &[0x37, END]),
+            ("@PMT(A1,B1,C1)", &[0x38, END]),
+            ("@PV(A1,B1,C1)", &[0x39, END]),
+            ("@FV(A1,B1,C1)", &[0x3a, END]),
+            ("@DAY(A1)", &[0x3c, END]),
+            ("@MONTH(A1)", &[0x3d, END]),
+            ("@YEAR(A1)", &[0x3e, END]),
+            ("@TIME(A1,B1,C1)", &[0x40, END]),
+            ("@HOUR(A1)", &[0x41, END]),
+            ("@MINUTE(A1)", &[0x42, END]),
+            ("@SECOND(A1)", &[0x43, END]),
+            ("@ISNUMBER(A1)", &[0x44, END]),
+            ("@ISSTRING(A1)", &[0x45, END]),
+            ("@DATEVALUE(A1)", &[0x4d, END]),
+            ("@VLOOKUP(12,A1..B3,1)", &[0x55, END]),
+            ("@NPV(B1,A1..A3)", &[0x56, END]),
+            ("@VAR(A1..A3,2)", &[0x57, 2, END]),
+            ("@STD(A1..A3)", &[0x58, 1, END]),
+            ("@IRR(B1,A1..A3)", &[0x59, END]),
+            ("@HLOOKUP(A1,B3..C4,1)", &[0x5a, END]),
+            ("@INDEX(A1..B3,1,2)", &[0x62, END]),
+            ("@COLS(A1..B3)", &[0x63, END]),
+            ("@ROWS(A1..B3)", &[0x64, END]),
+            ("@SLN(A1,B1,C1)", &[0x77, END]),
+            ("@SYD(A1,B1,C1,D1)", &[0x78, END]),
+            ("@DDB(A1,B1,C1,D1)", &[0x79, END]),
+        ] {
+            let tokens = Formula::parse(source)
+                .unwrap()
+                .to_wk1(origin(), &Names::new())
+                .unwrap();
+            assert!(tokens.ends_with(suffix), "{source}");
+            let (decoded, _) =
+                Formula::from_wk1(&tokens, origin(), &NamedReferences::default()).unwrap();
+            assert_eq!(decoded, source);
         }
     }
 

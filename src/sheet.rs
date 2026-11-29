@@ -4,6 +4,7 @@ use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashMap};
 use std::error::Error;
 use std::fmt;
+use std::ops::Range;
 use std::path::Path;
 
 use heritage_dos_console::{CodePage, decode_byte};
@@ -296,13 +297,30 @@ pub(crate) struct CellMetadata {
     pub tokens: Option<Vec<u8>>,
 }
 
+/// Controls when edits refresh formula results.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Recalculation {
+    #[default]
+    Automatic,
+    Manual,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct WorksheetTitles {
+    pub rows: Range<u16>,
+    pub columns: Range<u16>,
+}
+
 pub struct Sheet {
     cells: BTreeMap<Address, Cell>,
     formulas: BTreeMap<Address, Formula>,
     metadata: BTreeMap<Address, CellMetadata>,
     widths: [u8; COLUMNS as usize],
     pub(crate) names: Names,
+    pub(crate) titles: WorksheetTitles,
     circular: bool,
+    recalculation: Recalculation,
+    calculation_pending: bool,
 }
 
 impl Default for Sheet {
@@ -313,7 +331,10 @@ impl Default for Sheet {
             metadata: BTreeMap::new(),
             widths: [DEFAULT_WIDTH; COLUMNS as usize],
             names: Names::new(),
+            titles: WorksheetTitles::default(),
             circular: false,
+            recalculation: Recalculation::Automatic,
+            calculation_pending: false,
         }
     }
 }
@@ -328,6 +349,8 @@ impl Sheet {
     pub fn from_wk1(worksheet: &Worksheet<'_>) -> Self {
         let mut sheet = Self {
             names: worksheet.names.clone(),
+            titles: worksheet.titles.clone(),
+            recalculation: worksheet.recalculation,
             ..Self::default()
         };
         let named_references = formula::NamedReferences::new(&worksheet.names);
@@ -422,7 +445,9 @@ impl Sheet {
                 },
             );
         }
-        sheet.calculate_with_caches(string_caches);
+        if sheet.recalculation == Recalculation::Automatic {
+            sheet.calculate_with_caches(string_caches);
+        }
         sheet
     }
 
@@ -457,13 +482,13 @@ impl Sheet {
     pub fn define_name(&mut self, name: &str, range: CellRange) -> Result<(), ParseError> {
         self.names
             .insert(range_name(name).ok_or(ParseError)?, range);
-        self.calculate();
+        self.after_edit();
         Ok(())
     }
 
     pub fn delete_name(&mut self, name: &str) -> bool {
         if range_name(name).is_some_and(|name| self.names.remove(&name).is_some()) {
-            self.calculate();
+            self.after_edit();
             true
         } else {
             false
@@ -472,7 +497,7 @@ impl Sheet {
 
     pub fn reset_names(&mut self) {
         self.names.clear();
-        self.calculate();
+        self.after_edit();
     }
 
     pub(crate) fn name_from_labels(&mut self, range: CellRange, dx: i16, dy: i16) -> usize {
@@ -492,7 +517,7 @@ impl Sheet {
             .collect();
         let count = definitions.len();
         self.names.extend(definitions);
-        self.calculate();
+        self.after_edit();
         count
     }
 
@@ -507,7 +532,7 @@ impl Sheet {
             _ => return Err(ParseError),
         };
         self.set_content(address, content, None);
-        self.calculate();
+        self.after_edit();
         Ok(())
     }
 
@@ -533,7 +558,7 @@ impl Sheet {
                 break;
             }
         }
-        self.calculate();
+        self.after_edit();
     }
 
     pub(crate) fn extract_values(
@@ -607,7 +632,7 @@ impl Sheet {
             Address::new(last.col(), ROWS - 1).unwrap(),
         ));
         self.place(cells);
-        self.calculate();
+        self.after_edit();
         Ok(())
     }
 
@@ -697,7 +722,7 @@ impl Sheet {
                     (
                         CellContent::Formula {
                             source: input.to_owned(),
-                            cached: CalcValue::Err,
+                            cached: self.pending_formula_value(address),
                         },
                         Some(formula),
                     )
@@ -706,7 +731,7 @@ impl Sheet {
         };
 
         self.set_content(address, content, formula);
-        self.calculate();
+        self.after_edit();
         Ok(())
     }
 
@@ -720,12 +745,22 @@ impl Sheet {
             address,
             CellContent::Formula {
                 source: source.to_owned(),
-                cached: CalcValue::Err,
+                cached: self.pending_formula_value(address),
             },
             Some(formula),
         );
-        self.calculate();
+        self.after_edit();
         Ok(())
+    }
+
+    fn pending_formula_value(&self, address: Address) -> CalcValue {
+        if let Some(CellContent::Formula { cached, .. }) =
+            self.cell(address).and_then(|cell| cell.content.as_ref())
+        {
+            cached.clone()
+        } else {
+            CalcValue::Number(0.0)
+        }
     }
 
     fn set_content(&mut self, address: Address, content: CellContent, formula: Option<Formula>) {
@@ -749,12 +784,12 @@ impl Sheet {
 
     pub fn erase_cell(&mut self, address: Address) {
         self.remove(address);
-        self.calculate();
+        self.after_edit();
     }
 
     pub fn erase_range(&mut self, range: CellRange) {
         self.clear_range(range);
-        self.calculate();
+        self.after_edit();
     }
 
     fn addresses_in(&self, range: CellRange) -> Vec<Address> {
@@ -812,7 +847,7 @@ impl Sheet {
         }
         self.clear_range(target);
         self.place(cells);
-        self.calculate();
+        self.after_edit();
         Ok(())
     }
 
@@ -894,8 +929,31 @@ impl Sheet {
             .collect::<Result<Vec<_>, _>>()?;
         self.clear_range(range);
         self.place(cells);
-        self.calculate();
+        self.after_edit();
         Ok(())
+    }
+
+    pub fn recalculation(&self) -> Recalculation {
+        self.recalculation
+    }
+
+    pub fn set_recalculation(&mut self, mode: Recalculation) {
+        let was_manual = self.recalculation == Recalculation::Manual;
+        self.recalculation = mode;
+        if was_manual && mode == Recalculation::Automatic {
+            self.calculate();
+        }
+    }
+
+    pub fn calculation_pending(&self) -> bool {
+        self.calculation_pending
+    }
+
+    fn after_edit(&mut self) {
+        match self.recalculation {
+            Recalculation::Automatic => self.calculate(),
+            Recalculation::Manual => self.calculation_pending = true,
+        }
     }
 
     pub fn calculate(&mut self) {
@@ -906,6 +964,7 @@ impl Sheet {
         let (results, circular) =
             formula::recalculate(&self.cells, &self.formulas, &self.names, caches);
         self.circular = circular;
+        self.calculation_pending = false;
         for (address, result) in results {
             if let Some(CellContent::Formula { cached, .. }) = self
                 .cells
@@ -993,6 +1052,37 @@ mod tests {
 
     fn put(sheet: &mut Sheet, name: &str, input: &str) {
         sheet.enter(address(name), input).unwrap();
+    }
+
+    #[test]
+    fn stage_4f_manual_edits_preserve_caches_until_recalculation() {
+        let mut sheet = Sheet::default();
+        put(&mut sheet, "A1", "3");
+        put(&mut sheet, "B1", "@STRING(A1,0)");
+        put(&mut sheet, "C1", "@VALUE(B1)*2");
+        sheet.set_recalculation(Recalculation::Manual);
+        assert!(!sheet.calculation_pending());
+
+        sheet.fill(CellRange::parse("A1..A2").unwrap(), 5.0, 1.0, 6.0);
+        put(&mut sheet, "B1", "@STRING(A2,0)");
+        put(&mut sheet, "C2", "@ROWS(A1..A2)");
+        assert!(sheet.calculation_pending());
+        assert_eq!(value(&sheet, "B1"), CalcValue::Text("3".to_owned()));
+        assert_eq!(value(&sheet, "C1"), CalcValue::Number(6.0));
+        assert_eq!(value(&sheet, "C2"), CalcValue::Number(0.0));
+
+        sheet.calculate();
+        assert!(!sheet.calculation_pending());
+        assert_eq!(value(&sheet, "B1"), CalcValue::Text("6".to_owned()));
+        assert_eq!(value(&sheet, "C1"), CalcValue::Number(12.0));
+        assert_eq!(value(&sheet, "C2"), CalcValue::Number(2.0));
+
+        put(&mut sheet, "A2", "8");
+        sheet.set_recalculation(Recalculation::Automatic);
+        assert!(!sheet.calculation_pending());
+        assert_eq!(value(&sheet, "C1"), CalcValue::Number(16.0));
+        sheet.erase_cell(address("A2"));
+        assert_eq!(value(&sheet, "C1"), CalcValue::Number(0.0));
     }
 
     #[test]

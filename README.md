@@ -19,8 +19,8 @@ The worksheet starts at A1. Enter `8` in A1 and press Down to confirm and select
 
 | Keys | Action |
 | --- | --- |
-| Arrows, Home | Move one cell or return to A1 |
-| PgUp, PgDn, Tab, Shift+Tab | Go up or down 20 rows or move one screen horizontally |
+| Arrows, Home | Move one cell or return to the first scrolling cell |
+| PgUp, PgDn, Tab, Shift+Tab | Move one screen vertically or horizontally |
 | Digit, `+`, `-`, `.`, `(`, `@` | Start a value or formula |
 | Letter, `<`, `>`, `=`, `'`, `"`, `^` | Start a label. Explicit prefixes align it left, right, or center respectively |
 | Enter, arrow key | Accept a new entry. An arrow also moves the selection |
@@ -36,6 +36,8 @@ The worksheet starts at A1. Enter `8` in A1 and press Down to confirm and select
 | Ctrl+C | Exit the terminal session |
 
 - `/Worksheet Column Set-Width` sets the active column width. `/Worksheet Global Column-Width` sets all widths. `/Worksheet Erase Yes` starts a blank worksheet.
+- `/Worksheet Titles` pins the visible rows above the cell pointer with Horizontal, the visible columns to its left with Vertical, or both with Both. Clear releases the titles. WK1 Save and Retrieve carry the title settings.
+- `/Worksheet Global Recalculation` defaults to Automatic. In Manual, edits show `CALC` and formulas keep their cached results. F9 or the macro command `{CALC}` refreshes the results and clears the indicator. Selecting Automatic also refreshes the results. Manual mode and the last saved results are restored from WK1.
 - `/Range Erase`, `/Range Format`, and `/Range Label` apply to the selected rectangle or the active cell. To select by address, open `/Range`, press period, type a range such as `A1..C4`, and press Enter before choosing the command. Formats are General, Fixed, Currency, and Percent. Label alignment offers Left, Right, and Center.
 - `/Copy` and `/Move` take the top-left destination cell. Select the source beforehand or enter a source range such as `A1..C4` at the first prompt, then enter the destination. Copy shifts relative references and preserves absolute coordinates such as `$A$1`. Move retains formula text.
 - `/File Retrieve` and `/File List` show `.wk1` files in the current directory. In Retrieve, choose a file with the arrows and Enter to replace the current worksheet. Press Esc to go back.
@@ -44,9 +46,23 @@ The worksheet starts at A1. Enter `8` in A1 and press Down to confirm and select
 - `/Data Sort` asks for a Data-Range and a Primary-Key. Enter a column such as `B` and pick Ascending or Descending, or enter `B D` directly. Choose Go to reorder the rows in the rectangle, Reset to clear the settings, or Quit to return to the worksheet. Tied keys keep their order and blank keys sort last. Formulas in the sorted rows shift relative references with the row, and dependent cells recalculate.
 - `/Quit` offers No to resume work and Yes to exit. It warns when Yes would discard unsaved changes.
 
-The sparse worksheet spans A1 through IV8192. Formulas support signed arithmetic, comparisons, mixed and absolute references, `@SUM`, `@AVG`, `@MIN`, `@MAX`, `@COUNT`, `@ABS`, `@INT`, `@ROUND`, `@IF`, `@ERR`, and `@NA`. Ranges use the `A1..A5` syntax. Division by zero returns `ERR`. The status line shows `CIRC` when calculation encounters a circular reference.
+## Formulas
 
-To enter `@SUM(A1..A3)` in B1, type `@SUM(`, press Left to point at A1, press period, then press Down twice. Type `)` to return to VALUE and press Enter to save the formula in B1.
+The sparse worksheet spans A1 through IV8192. Formulas support signed arithmetic, comparisons, and mixed and absolute references. Division by zero returns `ERR`. The status line shows `CIRC` when calculation encounters a circular reference.
+
+| Family | Functions |
+| --- | --- |
+| Arithmetic and statistics | `@ABS`, `@INT`, `@ROUND`, `@MOD`, `@SQRT`, `@EXP`, `@LN`, `@LOG`, `@SIN`, `@COS`, `@TAN`, `@PI`, `@RAND`, `@SUM`, `@AVG`, `@MIN`, `@MAX`, `@COUNT`, `@STD`, `@VAR` |
+| Financial | `@NPV`, `@IRR`, `@PMT`, `@PV`, `@FV`, `@SLN`, `@DDB`, `@SYD` |
+| Dates and times | `@DATE`, `@DATEVALUE`, `@YEAR`, `@MONTH`, `@DAY`, `@TIME`, `@HOUR`, `@MINUTE`, `@SECOND`, `@NOW` |
+| Lookup and reference | `@VLOOKUP`, `@HLOOKUP`, `@INDEX`, `@CHOOSE`, `@COLS`, `@ROWS` |
+| Logical and special | `@IF`, `@ISERR`, `@ISNA`, `@ISNUMBER`, `@ISSTRING`, `@TRUE`, `@FALSE`, `@ERR`, `@NA` |
+
+- Enter ranges as `A1..A5` or use a defined name. To enter `@SUM(A1..A3)` in B1, type `@SUM(`, press Left, press period, then press Down twice. Type `)` to return to VALUE and press Enter.
+- Lookup functions search an ascending numeric key row or column and use the largest key at or below the requested value. Offsets in `@HLOOKUP`, `@VLOOKUP`, and `@INDEX` and the selector in `@CHOOSE` start at zero.
+- `@DATE` and `@YEAR` use years counted from 1900. January 1, 1900 is serial 1 and the Lotus leap day February 29, 1900 is serial 60. Time is the fractional part of a day, and `@NOW` uses the local clock.
+- `@STD` and `@VAR` use the population formulas. `@NPV` discounts the first cash flow by one period, and `@IRR` uses a guess to converge on a rate.
+
 
 ## String formulas
 
