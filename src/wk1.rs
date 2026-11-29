@@ -1,6 +1,10 @@
 //! Bounded record inspection for the Lotus WK1 version 0x0406 profile.
 
+use std::error::Error as StdError;
 use std::fmt;
+use std::fs::File;
+use std::io::Read;
+use std::path::Path;
 
 const BOF: u16 = 0x0000;
 const EOF: u16 = 0x0001;
@@ -15,6 +19,19 @@ pub const VERSION: u16 = 0x0406;
 
 /// Maximum supported input size.
 pub const MAX_FILE_BYTES: usize = 16 * 1024 * 1024;
+
+/// Read a regular WK1 input with a bounded allocation.
+pub fn read_file(path: &Path) -> Result<Vec<u8>, Box<dyn StdError>> {
+    let metadata = path.metadata()?;
+    if !metadata.is_file() || metadata.len() > MAX_FILE_BYTES as u64 {
+        return Err("input must be a regular file of at most 16 MiB".into());
+    }
+    let mut bytes = Vec::new();
+    File::open(path)?
+        .take(MAX_FILE_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Error {

@@ -1,16 +1,21 @@
 use std::error::Error;
 use std::ffi::OsString;
-use std::fs::File;
-use std::io::{self, BufWriter, Read, Write};
+use std::fs;
+use std::io::{self, BufWriter, Write};
 use std::path::Path;
 use std::process::ExitCode;
 
-use heritage_lotus123::wk1::{FormulaCache, MAX_FILE_BYTES, VERSION, Value, Worksheet};
+use heritage_dos_console::{CrosstermBackend, HeadlessBackend, parse_scripted_keys};
+use heritage_lotus123::sheet::Sheet;
+use heritage_lotus123::tui::Session;
+use heritage_lotus123::wk1::{FormulaCache, VERSION, Value, Worksheet, read_file};
 
 const USAGE: &str = "Usage:\n  heritage-lotus123 wk1 inspect <file.wk1>\n  heritage-lotus123 wk1 cells <file.wk1>\n  heritage-lotus123 wk1 formulas <file.wk1>\n\nSupported profile: WK1 version 0x0406, integer, number, label, and formula cell records.";
 
 enum Command<'a> {
     Help,
+    Interactive(Option<&'a Path>),
+    Headless(&'a Path, Option<&'a Path>),
     Inspect(&'a Path),
     Cells(&'a Path),
     Formulas(&'a Path),
@@ -18,7 +23,7 @@ enum Command<'a> {
 
 fn parse_args(args: &[OsString]) -> Option<Command<'_>> {
     match args {
-        [] => Some(Command::Help),
+        [] => Some(Command::Interactive(None)),
         [arg] if arg == "--help" || arg == "-h" => Some(Command::Help),
         [wk1, inspect, path] if wk1 == "wk1" && inspect == "inspect" => {
             Some(Command::Inspect(Path::new(path)))
@@ -29,8 +34,25 @@ fn parse_args(args: &[OsString]) -> Option<Command<'_>> {
         [wk1, formulas, path] if wk1 == "wk1" && formulas == "formulas" => {
             Some(Command::Formulas(Path::new(path)))
         }
+        [run] if run == "run" => Some(Command::Interactive(None)),
+        [run, path] if run == "run" && is_path(path) => {
+            Some(Command::Interactive(Some(Path::new(path))))
+        }
+        [flag, keys] if flag == "--headless-keys" && is_path(keys) => {
+            Some(Command::Headless(Path::new(keys), None))
+        }
+        [flag, keys, path] if flag == "--headless-keys" && is_path(keys) && is_path(path) => {
+            Some(Command::Headless(Path::new(keys), Some(Path::new(path))))
+        }
+        [path] if path != "wk1" && is_path(path) => {
+            Some(Command::Interactive(Some(Path::new(path))))
+        }
         _ => None,
     }
+}
+
+fn is_path(arg: &OsString) -> bool {
+    !arg.as_encoded_bytes().starts_with(b"-")
 }
 
 fn main() -> ExitCode {
@@ -39,8 +61,14 @@ fn main() -> ExitCode {
         eprintln!("{USAGE}");
         return ExitCode::from(2);
     };
-    let mut out = BufWriter::new(io::stdout().lock());
-    match run(command, &mut out).and_then(|()| Ok(out.flush()?)) {
+    let result = match command {
+        Command::Interactive(file) => interactive(file),
+        command => {
+            let mut out = BufWriter::new(io::stdout().lock());
+            run(command, &mut out).and_then(|()| Ok(out.flush()?))
+        }
+    };
+    match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("heritage-lotus123: {error}");
@@ -49,29 +77,42 @@ fn main() -> ExitCode {
     }
 }
 
+fn session(file: Option<&Path>) -> Result<Session, Box<dyn Error>> {
+    let sheet = file.map(Sheet::load).transpose()?.unwrap_or_default();
+    Ok(Session::new(sheet, file.map(Path::to_path_buf)))
+}
+
+fn interactive(file: Option<&Path>) -> Result<(), Box<dyn Error>> {
+    let mut session = session(file)?;
+    let mut backend = CrosstermBackend::enter()?;
+    session.run(&mut backend)?;
+    Ok(())
+}
+
 fn run(command: Command<'_>, out: &mut impl Write) -> Result<(), Box<dyn Error>> {
     let path = match command {
         Command::Help => {
             writeln!(out, "{USAGE}")?;
             return Ok(());
         }
+        Command::Headless(keys, file) => {
+            let keys = parse_scripted_keys(&fs::read_to_string(keys)?)?;
+            let mut backend = HeadlessBackend::with_keys(keys);
+            session(file)?.run(&mut backend)?;
+            return writeln!(out, "{}", backend.last_frame().unwrap().render_snapshot())
+                .map_err(Into::into);
+        }
         Command::Inspect(path) | Command::Cells(path) | Command::Formulas(path) => path,
+        Command::Interactive(_) => unreachable!(),
     };
-    let metadata = path.metadata()?;
-    if !metadata.is_file() || metadata.len() > MAX_FILE_BYTES as u64 {
-        return Err("input must be a regular file of at most 16 MiB".into());
-    }
-    let mut bytes = Vec::new();
-    File::open(path)?
-        .take(MAX_FILE_BYTES as u64 + 1)
-        .read_to_end(&mut bytes)?;
+    let bytes = read_file(path)?;
     let sheet = Worksheet::parse(&bytes)?;
 
     match command {
         Command::Inspect(_) => inspect(&sheet, out)?,
         Command::Cells(_) => cells(&sheet, out)?,
         Command::Formulas(_) => formulas(&sheet, out)?,
-        Command::Help => unreachable!(),
+        Command::Help | Command::Interactive(_) | Command::Headless(..) => unreachable!(),
     }
     Ok(())
 }

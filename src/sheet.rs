@@ -1,0 +1,564 @@
+//! Sparse in-memory worksheet and import of supported WK1 cells.
+
+use std::collections::BTreeMap;
+use std::error::Error;
+use std::fmt;
+use std::path::Path;
+
+use heritage_dos_console::{CodePage, decode_byte};
+
+use crate::formula::{self, CalcValue, Formula, ParseError};
+use crate::wk1::{self, FormulaCache, Value, Worksheet};
+
+pub const COLUMNS: u16 = 256;
+pub const ROWS: u16 = 8192;
+pub const DEFAULT_WIDTH: u8 = 9;
+pub const MAX_WIDTH: u8 = (heritage_dos_console::COLS - 5) as u8;
+pub const MAX_DECIMALS: u8 = 15;
+
+/// A zero-based grid address ordered by row, then column.
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub struct Address {
+    row: u16,
+    col: u16,
+}
+
+impl Address {
+    pub fn new(col: u16, row: u16) -> Option<Self> {
+        (col < COLUMNS && row < ROWS).then_some(Self { row, col })
+    }
+
+    pub fn col(self) -> u16 {
+        self.col
+    }
+
+    pub fn row(self) -> u16 {
+        self.row
+    }
+
+    pub fn parse(text: &str) -> Option<Self> {
+        let text = text.trim();
+        let row_start = text.bytes().position(|byte| !byte.is_ascii_alphabetic())?;
+        let (col, row) = text.split_at(row_start);
+        Self::from_names(col, row)
+    }
+
+    pub(crate) fn from_names(col: &str, row: &str) -> Option<Self> {
+        if col.is_empty()
+            || col.len() > 2
+            || !col.bytes().all(|byte| byte.is_ascii_alphabetic())
+            || !row.bytes().all(|byte| byte.is_ascii_digit())
+        {
+            return None;
+        }
+        let col = col.bytes().fold(0, |index, byte| {
+            26 * index + u16::from(byte.to_ascii_uppercase() - b'A' + 1)
+        });
+        Self::new(col - 1, row.parse::<u16>().ok()?.checked_sub(1)?)
+    }
+
+    pub fn column_name(self) -> String {
+        let mut index = self.col;
+        let last = (b'A' + (index % 26) as u8) as char;
+        if index < 26 {
+            return last.to_string();
+        }
+        index = index / 26 - 1;
+        let first = (b'A' + index as u8) as char;
+        format!("{first}{last}")
+    }
+}
+
+impl fmt::Display for Address {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}{}", self.column_name(), self.row + 1)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum Format {
+    #[default]
+    General,
+    Fixed(u8),
+    Currency(u8),
+    Percent(u8),
+}
+
+impl Format {
+    fn from_wk1(format: u8) -> Self {
+        let decimals = format & 0x0f;
+        match (format & 0x70) >> 4 {
+            0 => Self::Fixed(decimals),
+            2 => Self::Currency(decimals),
+            3 => Self::Percent(decimals),
+            _ => Self::General,
+        }
+    }
+
+    pub fn indicator(self) -> String {
+        match self {
+            Self::General => "G".to_owned(),
+            Self::Fixed(decimals) => format!("F{decimals}"),
+            Self::Currency(decimals) => format!("C{decimals}"),
+            Self::Percent(decimals) => format!("P{decimals}"),
+        }
+    }
+
+    pub fn display(self, value: CalcValue) -> String {
+        let n = match value {
+            CalcValue::Err => return "ERR".to_owned(),
+            CalcValue::Na => return "NA".to_owned(),
+            CalcValue::Number(n) => n,
+        };
+        match self {
+            Self::General => n.to_string(),
+            Self::Fixed(decimals) => format!("{n:.precision$}", precision = usize::from(decimals)),
+            Self::Currency(decimals) => {
+                let sign = if n.is_sign_negative() { "-" } else { "" };
+                format!(
+                    "{sign}${:.precision$}",
+                    n.abs(),
+                    precision = usize::from(decimals)
+                )
+            }
+            Self::Percent(decimals) => {
+                format!(
+                    "{:.precision$}%",
+                    n * 100.0,
+                    precision = usize::from(decimals)
+                )
+            }
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum CellContent {
+    Number(f64),
+    Label {
+        prefix: char,
+        text: String,
+    },
+    /// An empty source denotes an imported formula with an opaque token stream.
+    Formula {
+        source: String,
+        cached: CalcValue,
+    },
+}
+
+impl CellContent {
+    pub fn raw(&self) -> String {
+        match self {
+            Self::Number(value) => value.to_string(),
+            Self::Label { prefix, text } => format!("{prefix}{text}"),
+            Self::Formula { source, cached } if source.is_empty() => {
+                Format::General.display(*cached)
+            }
+            Self::Formula { source, .. } => source.clone(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Cell {
+    pub content: Option<CellContent>,
+    pub format: Format,
+}
+
+pub struct Sheet {
+    cells: BTreeMap<Address, Cell>,
+    formulas: BTreeMap<Address, Formula>,
+    widths: [u8; COLUMNS as usize],
+    circular: bool,
+}
+
+impl Default for Sheet {
+    fn default() -> Self {
+        Self {
+            cells: BTreeMap::new(),
+            formulas: BTreeMap::new(),
+            widths: [DEFAULT_WIDTH; COLUMNS as usize],
+            circular: false,
+        }
+    }
+}
+
+impl Sheet {
+    pub fn load(path: &Path) -> Result<Self, Box<dyn Error>> {
+        let bytes = wk1::read_file(path)?;
+        let sheet = Worksheet::parse(&bytes)?;
+        Ok(Self::from_wk1(&sheet))
+    }
+
+    pub fn from_wk1(worksheet: &Worksheet<'_>) -> Self {
+        let mut sheet = Self::default();
+        for cell in worksheet.cells() {
+            let content = match cell.value {
+                Value::Integer(value) => CellContent::Number(f64::from(value)),
+                Value::Number { bits } => CellContent::Number(f64::from_bits(bits)),
+                Value::Label { prefix, bytes } => CellContent::Label {
+                    prefix: match prefix {
+                        b'"' => '"',
+                        b'^' => '^',
+                        _ => '\'',
+                    },
+                    text: bytes
+                        .iter()
+                        .map(|&byte| decode_byte(CodePage::Cp437, byte))
+                        .collect(),
+                },
+                Value::Formula { cached_bits, .. } => CellContent::Formula {
+                    source: String::new(),
+                    cached: match FormulaCache::from_bits(cached_bits) {
+                        FormulaCache::Binary64(bits) => CalcValue::Number(f64::from_bits(bits)),
+                        FormulaCache::Error => CalcValue::Err,
+                        FormulaCache::NotAvailable => CalcValue::Na,
+                    },
+                },
+            };
+            sheet.cells.insert(
+                Address::new(cell.column, cell.row).unwrap(),
+                Cell {
+                    content: Some(content),
+                    format: Format::from_wk1(cell.format),
+                },
+            );
+        }
+        sheet
+    }
+
+    pub fn cell(&self, address: Address) -> Option<&Cell> {
+        self.cells.get(&address)
+    }
+
+    pub fn column_width(&self, col: u16) -> u8 {
+        self.widths[usize::from(col)]
+    }
+
+    pub fn set_column_width(&mut self, col: u16, width: u8) {
+        self.widths[usize::from(col)] = width.clamp(1, MAX_WIDTH);
+    }
+
+    pub fn set_global_width(&mut self, width: u8) {
+        self.widths.fill(width.clamp(1, MAX_WIDTH));
+    }
+
+    pub fn set_format(&mut self, address: Address, format: Format) {
+        let cell = self.cells.entry(address).or_default();
+        cell.format = format;
+        if format == Format::General && cell.content.is_none() {
+            self.cells.remove(&address);
+        }
+    }
+
+    pub fn align_label(&mut self, address: Address, alignment: char) {
+        if matches!(alignment, '\'' | '"' | '^')
+            && let Some(CellContent::Label { prefix, .. }) = self
+                .cells
+                .get_mut(&address)
+                .and_then(|cell| cell.content.as_mut())
+        {
+            *prefix = alignment;
+        }
+    }
+
+    pub fn enter(&mut self, address: Address, input: &str) -> Result<(), ParseError> {
+        let first = input.chars().next().ok_or(ParseError)?;
+        let (content, formula) = match first {
+            '\'' | '"' | '^' => (
+                CellContent::Label {
+                    prefix: first,
+                    text: input[first.len_utf8()..].to_owned(),
+                },
+                None,
+            ),
+            first if first.is_alphabetic() => (
+                CellContent::Label {
+                    prefix: '\'',
+                    text: input.to_owned(),
+                },
+                None,
+            ),
+            _ => match input.trim().parse::<f64>() {
+                Ok(value) if value.is_finite() => (CellContent::Number(value), None),
+                _ => {
+                    let formula = Formula::parse(input)?;
+                    (
+                        CellContent::Formula {
+                            source: input.to_owned(),
+                            cached: CalcValue::Err,
+                        },
+                        Some(formula),
+                    )
+                }
+            },
+        };
+
+        self.cells.entry(address).or_default().content = Some(content);
+        self.formulas.remove(&address);
+        if let Some(formula) = formula {
+            self.formulas.insert(address, formula);
+        }
+        self.calculate();
+        Ok(())
+    }
+
+    pub fn erase_cell(&mut self, address: Address) {
+        self.cells.remove(&address);
+        self.formulas.remove(&address);
+        self.calculate();
+    }
+
+    pub fn erase_all(&mut self) {
+        *self = Self::default();
+    }
+
+    /// Copy a single cell with relative references, or move it with its original formula.
+    pub fn transfer(&mut self, from: Address, to: Address, moving: bool) -> Result<(), ParseError> {
+        if from == to {
+            return Ok(());
+        }
+
+        if moving {
+            let cell = self.cells.remove(&from);
+            let formula = self.formulas.remove(&from);
+            self.put(to, cell, formula);
+        } else {
+            let mut cell = self.cells.get(&from).cloned();
+            let mut formula = None;
+            if let Some(parsed) = self.formulas.get(&from)
+                && let Some(CellContent::Formula { source, .. }) =
+                    cell.as_mut().and_then(|cell| cell.content.as_mut())
+            {
+                *source = parsed.copy_source(source, from, to);
+                formula = Some(Formula::parse(source)?);
+            }
+            self.put(to, cell, formula);
+        }
+        self.calculate();
+        Ok(())
+    }
+
+    fn put(&mut self, address: Address, cell: Option<Cell>, formula: Option<Formula>) {
+        self.cells.remove(&address);
+        self.formulas.remove(&address);
+        if let Some(cell) = cell {
+            self.cells.insert(address, cell);
+        }
+        if let Some(formula) = formula {
+            self.formulas.insert(address, formula);
+        }
+    }
+
+    pub fn calculate(&mut self) {
+        let (results, circular) = formula::recalculate(&self.cells, &self.formulas);
+        self.circular = circular;
+        for (address, result) in results {
+            if let Some(CellContent::Formula { cached, .. }) = self
+                .cells
+                .get_mut(&address)
+                .and_then(|cell| cell.content.as_mut())
+            {
+                *cached = result;
+            }
+        }
+    }
+
+    pub fn is_circular(&self) -> bool {
+        self.circular
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn address(name: &str) -> Address {
+        Address::parse(name).unwrap()
+    }
+
+    fn value(sheet: &Sheet, name: &str) -> CalcValue {
+        match sheet
+            .cell(address(name))
+            .and_then(|cell| cell.content.as_ref())
+        {
+            Some(CellContent::Number(value)) => CalcValue::Number(*value),
+            Some(CellContent::Formula { cached, .. }) => *cached,
+            cell => panic!("expected numeric content in {name}, got {cell:?}"),
+        }
+    }
+
+    fn put(sheet: &mut Sheet, name: &str, input: &str) {
+        sheet.enter(address(name), input).unwrap();
+    }
+
+    #[test]
+    fn uses_the_full_lotus_grid() {
+        for col in 0..COLUMNS {
+            let address = Address::new(col, ROWS - 1).unwrap();
+            assert_eq!(Address::parse(&address.to_string()), Some(address));
+        }
+        assert_eq!(address("iv8192").to_string(), "IV8192");
+        for outside in ["IW1", "A8193", "A0", "A+1", "A", "1", "$A1"] {
+            assert_eq!(Address::parse(outside), None, "{outside}");
+        }
+    }
+
+    #[test]
+    fn imports_wk1_caches_and_can_replace_an_opaque_formula() {
+        let worksheet = Worksheet::parse(include_bytes!("../fixtures/demo.wk1")).unwrap();
+        let mut sheet = Sheet::from_wk1(&worksheet);
+        assert_eq!(value(&sheet, "A1"), CalcValue::Number(-42.0));
+        assert_eq!(value(&sheet, "D1"), CalcValue::Number(1.5));
+        assert_eq!(value(&sheet, "E1"), CalcValue::Err);
+        assert_eq!(value(&sheet, "F1"), CalcValue::Na);
+        assert_eq!(sheet.cell(address("C1")).unwrap().format, Format::Fixed(2));
+        assert_eq!(
+            sheet.cell(address("B2")).unwrap().content,
+            Some(CellContent::Label {
+                prefix: '\'',
+                text: "CAFEé".into()
+            })
+        );
+        put(&mut sheet, "D2", "+D1*2");
+        put(&mut sheet, "E2", "+E1+1");
+        put(&mut sheet, "F2", "+F1+1");
+        assert_eq!(value(&sheet, "D2"), CalcValue::Number(3.0));
+        assert_eq!(value(&sheet, "E2"), CalcValue::Err);
+        assert_eq!(value(&sheet, "F2"), CalcValue::Na);
+        put(&mut sheet, "D1", "+A1/2");
+        assert_eq!(value(&sheet, "D2"), CalcValue::Number(-42.0));
+        assert_eq!(value(&sheet, "E1"), CalcValue::Err);
+        assert_eq!(value(&sheet, "F1"), CalcValue::Na);
+    }
+
+    #[test]
+    fn evaluates_arithmetic_functions_and_sparse_rectangular_ranges() {
+        let mut sheet = Sheet::default();
+        for (name, input) in [
+            ("A1", "8"),
+            ("A2", "-A1/2"),
+            ("B2", "4"),
+            ("B3", "'text"),
+            ("C2", "100"),
+        ] {
+            put(&mut sheet, name, input);
+        }
+        for (input, expected) in [
+            ("+A1*2", 16.0),
+            ("-a1/2", -4.0),
+            ("(A1+B2)/A1", 1.5),
+            ("+A1+10", 18.0),
+            ("+1.5E-1+.25", 0.4),
+            ("@SUM(A1..A2)", 4.0),
+            ("@SUM(B3..A1, 2)", 10.0),
+            ("@AVG(A1..B3)", 8.0 / 3.0),
+            ("@MIN(A1..B3)", -4.0),
+            ("@MAX(A1..B3)", 8.0),
+            ("@COUNT(A1..B3)", 4.0),
+            ("@COUNT(B3,A3,9)", 3.0),
+            ("@ABS(A2)", 4.0),
+            ("@INT(-2.5)", -2.0),
+            ("@ROUND(1.234,2)", 1.23),
+            ("@ROUND(-156,-1)", -160.0),
+            ("@IF($A$1>=8,5,@ERR)", 5.0),
+            ("@IF(A1<>8,@NA,6)", 6.0),
+            ("+-2^2", -4.0),
+        ] {
+            put(&mut sheet, "D1", input);
+            assert_eq!(value(&sheet, "D1"), CalcValue::Number(expected), "{input}");
+        }
+        assert!(sheet.enter(address("D1"), "@SUM(A1..)").is_err());
+        assert_eq!(value(&sheet, "D1"), CalcValue::Number(-4.0));
+    }
+
+    #[test]
+    fn recalculates_errors_and_circular_references_after_edits() {
+        let mut sheet = Sheet::default();
+        put(&mut sheet, "A1", "@NA");
+        put(&mut sheet, "A2", "@SUM(A1..A1)");
+        put(&mut sheet, "A3", "+A2*2");
+        assert_eq!(value(&sheet, "A3"), CalcValue::Na);
+        put(&mut sheet, "B1", "@COUNT(A1..A3)");
+        assert_eq!(value(&sheet, "B1"), CalcValue::Number(3.0));
+        put(&mut sheet, "A1", "+1/0");
+        assert_eq!(value(&sheet, "A3"), CalcValue::Err);
+        put(&mut sheet, "A1", "+A3");
+        assert!(sheet.is_circular());
+        assert_eq!(value(&sheet, "A1"), CalcValue::Err);
+        assert_eq!(value(&sheet, "A2"), CalcValue::Err);
+        assert_eq!(value(&sheet, "A3"), CalcValue::Err);
+        put(&mut sheet, "A1", "@IF(1,4,A3)");
+        assert!(!sheet.is_circular());
+        assert_eq!(value(&sheet, "A3"), CalcValue::Number(8.0));
+        sheet.erase_cell(address("A1"));
+        assert_eq!(value(&sheet, "A3"), CalcValue::Number(0.0));
+    }
+
+    #[test]
+    fn evaluates_a_dependency_chain_across_all_rows() {
+        let mut sheet = Sheet::default();
+        for row in 0..ROWS - 1 {
+            let address = Address::new(0, row).unwrap();
+            let source = format!("+A{}+1", row + 2);
+            sheet
+                .formulas
+                .insert(address, Formula::parse(&source).unwrap());
+            sheet.cells.insert(
+                address,
+                Cell {
+                    content: Some(CellContent::Formula {
+                        source,
+                        cached: CalcValue::Err,
+                    }),
+                    format: Format::General,
+                },
+            );
+        }
+        put(&mut sheet, "A8192", "1");
+        assert_eq!(value(&sheet, "A1"), CalcValue::Number(8192.0));
+        put(&mut sheet, "A8192", "+A1");
+        assert!(sheet.is_circular());
+        assert_eq!(value(&sheet, "A1"), CalcValue::Err);
+    }
+
+    #[test]
+    fn copy_shifts_relative_references_and_move_keeps_formula_text() {
+        let mut sheet = Sheet::default();
+        for (name, input) in [("A1", "2"), ("B1", "3"), ("A2", "5"), ("B2", "7")] {
+            put(&mut sheet, name, input);
+        }
+        put(&mut sheet, "C1", "+A1+$A1+A$1+$A$1");
+        sheet.set_format(address("C1"), Format::Fixed(2));
+        sheet.transfer(address("C1"), address("D2"), false).unwrap();
+        assert_eq!(sheet.cell(address("D2")).unwrap().format, Format::Fixed(2));
+        assert_eq!(
+            sheet
+                .cell(address("D2"))
+                .unwrap()
+                .content
+                .as_ref()
+                .unwrap()
+                .raw(),
+            "+B2+$A2+B$1+$A$1"
+        );
+        assert_eq!(value(&sheet, "D2"), CalcValue::Number(17.0));
+        sheet.transfer(address("D2"), address("D3"), true).unwrap();
+        assert!(sheet.cell(address("D2")).is_none());
+        assert_eq!(value(&sheet, "D3"), CalcValue::Number(17.0));
+
+        put(&mut sheet, "C1", "@SUM(A1..B1)");
+        sheet.transfer(address("C1"), address("B1"), false).unwrap();
+        assert_eq!(
+            sheet
+                .cell(address("B1"))
+                .unwrap()
+                .content
+                .as_ref()
+                .unwrap()
+                .raw(),
+            "@SUM(#REF!..A1)"
+        );
+        assert_eq!(value(&sheet, "B1"), CalcValue::Err);
+    }
+}
