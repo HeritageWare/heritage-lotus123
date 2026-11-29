@@ -11,24 +11,24 @@ use heritage_dos_console::{
 };
 
 use crate::formula::CalcValue;
-use crate::print::{Margin, PrintFile, PrintSettings};
+use crate::print::{Margin, PrintFile, PrintFormat, PrintSettings};
 use crate::query::Query;
 use crate::sheet::{
-    Address, COLUMNS, CellContent, CellRange, CombineMode, Format, MAX_DECIMALS, MAX_WIDTH,
-    ROWS as SHEET_ROWS, Recalculation, Sheet, WorksheetTitles, XtractMode, range_name,
+    Address, CellContent, CellRange, CombineMode, Format, MAX_DECIMALS, MAX_WIDTH, Recalculation,
+    Sheet, WorksheetTitles, XtractMode, range_name,
 };
 
 mod graph;
+mod window;
 mod worksheet_macro;
 use graph::{GraphSettings, GraphTitle, GraphType};
+use window::{Viewport, Window, WindowCommand};
 use worksheet_macro::MacroRun;
 
 const HEADING: usize = 3;
 const FIRST_ROW: usize = HEADING + 1;
 const STATUS: usize = ROWS - 1;
 const VISIBLE_ROWS: u16 = (STATUS - FIRST_ROW) as u16;
-const GUTTER: usize = 5;
-const GRID_WIDTH: usize = COLS - GUTTER;
 const ENTRY_LIMIT: usize = 512;
 
 const TEXT: Attr = Attr::new(Color::LightGray, Color::Black);
@@ -43,10 +43,9 @@ pub struct Session {
     file: Option<PathBuf>,
     pending_save: Option<WorksheetSave>,
     modified: bool,
-    address: Address,
+    view: Viewport,
+    window: Option<Window>,
     range_anchor: Option<Address>,
-    left: u16,
-    top: u16,
     menus: Vec<MenuCursor>,
     mode: Mode,
     notice: String,
@@ -67,10 +66,9 @@ impl Session {
             file,
             pending_save: None,
             modified: false,
-            address: Address::default(),
+            view: Viewport::default(),
+            window: None,
             range_anchor: None,
-            left: 0,
-            top: 0,
             menus: Vec::new(),
             mode: Mode::Ready,
             notice: String::new(),
@@ -134,7 +132,7 @@ impl Session {
             && is_arrow(key.code)
             && matches!(self.mode, Mode::Ready | Mode::Menu)
         {
-            self.range_anchor.get_or_insert(self.address);
+            self.range_anchor.get_or_insert(self.view.address);
             self.navigate(key.code);
             return;
         }
@@ -160,7 +158,7 @@ impl Session {
                 self.range_anchor = None;
                 let content = self
                     .sheet
-                    .cell(self.address)
+                    .cell(self.view.address)
                     .and_then(|cell| cell.content.as_ref());
                 let (text, opaque, formula) = match content {
                     Some(CellContent::Formula { source, .. }) if source.is_empty() => {
@@ -175,6 +173,10 @@ impl Session {
                     &text,
                 ));
             }
+            F(6) if self.window.is_some() => {
+                self.range_anchor = None;
+                self.switch_window();
+            }
             F(9) => {
                 self.modified |= self.sheet.calculation_pending();
                 self.sheet.calculate();
@@ -185,8 +187,8 @@ impl Session {
             F(10) => self.mode = Mode::Graph,
             Esc => self.range_anchor = None,
             Delete => {
-                self.modified |= self.sheet.cell(self.address).is_some();
-                self.sheet.erase_cell(self.address);
+                self.modified |= self.sheet.cell(self.view.address).is_some();
+                self.sheet.erase_cell(self.view.address);
                 self.range_anchor = None;
             }
             Char('/') => {
@@ -208,142 +210,16 @@ impl Session {
     }
 
     fn active_range(&self) -> CellRange {
-        CellRange::new(self.range_anchor.unwrap_or(self.address), self.address)
-    }
-
-    fn navigate(&mut self, code: KeyCode) {
-        use KeyCode::*;
-
-        let mut col = self.address.col();
-        let mut row = self.address.row();
-        match code {
-            Up => row = row.saturating_sub(1),
-            Down => row = (row + 1).min(SHEET_ROWS - 1),
-            Left => col = col.saturating_sub(1),
-            Right => col = (col + 1).min(COLUMNS - 1),
-            Home => {
-                col = self.sheet.titles.columns.end;
-                row = self.sheet.titles.rows.end;
-                self.left = col;
-                self.top = row;
-            }
-            PageUp => {
-                let page = self.scrollable_rows();
-                row = row.saturating_sub(page);
-                self.top = self.top.saturating_sub(page);
-            }
-            PageDown => {
-                let page = self.scrollable_rows();
-                row = (row + page).min(SHEET_ROWS - 1);
-                self.top = (self.top + page).min(SHEET_ROWS - page);
-            }
-            Tab => {
-                if let Some((last, _, _)) = self.visible_columns().last()
-                    && last + 1 < COLUMNS
-                {
-                    col = last + 1;
-                    self.left = col;
-                }
-            }
-            BackTab => {
-                let mut width = self.title_width();
-                while let Some(previous) = (0..self.left)
-                    .rev()
-                    .find(|col| !self.sheet.titles.columns.contains(col))
-                {
-                    let next = usize::from(self.sheet.column_width(previous));
-                    if width + next > GRID_WIDTH {
-                        break;
-                    }
-                    width += next;
-                    self.left = previous;
-                }
-                col = self.left;
-            }
-            _ => return,
-        }
-        self.select(Address::new(col, row).unwrap());
-    }
-
-    fn select(&mut self, address: Address) {
-        self.address = address;
-        let col = address.col();
-        let selected_width = if self.sheet.titles.columns.contains(&col) {
-            0
-        } else {
-            usize::from(self.sheet.column_width(col))
-        };
-        if self.title_width() + selected_width > GRID_WIDTH {
-            self.sheet.titles.columns = 0..0;
-        }
-        if self.sheet.titles.rows.len() >= usize::from(VISIBLE_ROWS) {
-            self.sheet.titles.rows = 0..0;
-        }
-        if !self.sheet.titles.columns.contains(&col) {
-            self.left = self.left.min(col);
-            let mut width = self.title_width();
-            for visible in (self.left..=col)
-                .rev()
-                .filter(|col| !self.sheet.titles.columns.contains(col))
-            {
-                width += usize::from(self.sheet.column_width(visible));
-                if width > GRID_WIDTH {
-                    self.left = visible + 1;
-                    break;
-                }
-            }
-        }
-        let row = address.row();
-        if !self.sheet.titles.rows.contains(&row) {
-            let earliest = (0..=row)
-                .rev()
-                .filter(|row| !self.sheet.titles.rows.contains(row))
-                .nth(usize::from(self.scrollable_rows() - 1))
-                .unwrap_or(0);
-            self.top = self.top.clamp(earliest, row);
-        }
-        if self.sheet.titles.columns.contains(&self.left) {
-            self.left = self.sheet.titles.columns.end;
-        }
-        if self.sheet.titles.rows.contains(&self.top) {
-            self.top = self.sheet.titles.rows.end;
-        }
-    }
-
-    fn scrollable_rows(&self) -> u16 {
-        VISIBLE_ROWS - self.sheet.titles.rows.len() as u16
-    }
-
-    fn title_width(&self) -> usize {
-        self.sheet
-            .titles
-            .columns
-            .clone()
-            .map(|col| usize::from(self.sheet.column_width(col)))
-            .sum()
-    }
-
-    fn visible_rows(&self) -> impl Iterator<Item = u16> {
-        title_and_scroll(&self.sheet.titles.rows, self.top, SHEET_ROWS)
-            .take(usize::from(VISIBLE_ROWS))
-    }
-
-    fn visible_columns(&self) -> impl Iterator<Item = (u16, usize, usize)> {
-        title_and_scroll(&self.sheet.titles.columns, self.left, COLUMNS).scan(
-            GUTTER,
-            |left, col| {
-                let width = usize::from(self.sheet.column_width(col));
-                let start = *left;
-                *left += width;
-                (*left <= COLS).then_some((col, start, width))
-            },
+        CellRange::new(
+            self.range_anchor.unwrap_or(self.view.address),
+            self.view.address,
         )
     }
 
     fn set_titles(&mut self, command: TitleCommand) {
         let old = &self.sheet.titles;
-        let rows = title_range(&old.rows, self.top, self.address.row());
-        let columns = title_range(&old.columns, self.left, self.address.col());
+        let rows = title_range(&old.rows, self.view.top, self.view.address.row());
+        let columns = title_range(&old.columns, self.view.left, self.view.address.col());
         let titles = match command {
             TitleCommand::Both => WorksheetTitles { rows, columns },
             TitleCommand::Horizontal => WorksheetTitles {
@@ -356,15 +232,15 @@ impl Session {
             },
             TitleCommand::Clear => WorksheetTitles::default(),
         };
-        if self.top == old.rows.end && titles.rows.is_empty() {
-            self.top = old.rows.start;
+        if self.view.top == old.rows.end && titles.rows.is_empty() {
+            self.view.top = old.rows.start;
         }
-        if self.left == old.columns.end && titles.columns.is_empty() {
-            self.left = old.columns.start;
+        if self.view.left == old.columns.end && titles.columns.is_empty() {
+            self.view.left = old.columns.start;
         }
         self.modified |= *old != titles;
         self.sheet.titles = titles;
-        self.select(self.address);
+        self.select(self.view.address);
         self.close_menu();
     }
 
@@ -377,6 +253,10 @@ impl Session {
             }
             KeyCode::Right => menu.selected = (menu.selected + 1) % menu.items.len(),
             KeyCode::Enter => self.choose_menu_item(),
+            KeyCode::F(6) if self.window.is_some() => {
+                self.range_anchor = None;
+                self.switch_window();
+            }
             KeyCode::F(10) => self.mode = Mode::Graph,
             KeyCode::Char('.') if std::ptr::eq(menu.items, RANGE) => {
                 self.prompt(Prompt::Selection);
@@ -392,6 +272,10 @@ impl Session {
                 if self.menus.is_empty() {
                     self.mode = Mode::Ready;
                 }
+            }
+            // Keep the Pg-Length shortcut accepted by earlier releases of this program.
+            KeyCode::Char('p' | 'P') if std::ptr::eq(menu.items, PRINT_MARGINS) => {
+                self.prompt(Prompt::PrintMargin(Margin::PageLength));
             }
             KeyCode::Char(ch) if ch.is_ascii_alphanumeric() => {
                 if let Some(index) = menu
@@ -422,6 +306,13 @@ impl Session {
                 self.finish_change();
             }
             Action::Titles(command) => self.set_titles(command),
+            Action::Window(command) => match self.set_window(command) {
+                Ok(()) => {
+                    self.range_anchor = None;
+                    self.close_menu();
+                }
+                Err(error) => self.error = Some(error.to_owned()),
+            },
             Action::Recalculation(mode) => {
                 self.modified |= self.sheet.recalculation() != mode;
                 self.sheet.set_recalculation(mode);
@@ -434,6 +325,7 @@ impl Session {
                 self.query = Query::default();
                 self.graph = GraphSettings::default();
                 self.print = PrintSettings::default();
+                self.window = None;
                 self.navigate(KeyCode::Home);
                 self.finish_change();
             }
@@ -521,8 +413,18 @@ impl Session {
                 match setting {
                     PrintClear::All => self.print = PrintSettings::default(),
                     PrintClear::Range => self.print.range = None,
-                    PrintClear::Format => self.print.format.reset_margins(),
+                    PrintClear::Borders => self.print.format.clear_borders(),
+                    PrintClear::Format => self.print.format.reset_page_layout(),
                 }
+                self.menus.pop();
+            }
+            Action::PrintNoMargins => self.print.format.clear_margins(),
+            Action::PrintContent(cell_formulas) => {
+                self.print.format.cell_formulas = cell_formulas;
+                self.menus.pop();
+            }
+            Action::PrintFormatted(formatted) => {
+                self.print.format.formatted = formatted;
                 self.menus.pop();
             }
             Action::PrintGo => {
@@ -551,11 +453,11 @@ impl Session {
     fn prompt(&mut self, prompt: Prompt) {
         let text = match prompt {
             Prompt::Width { global: false } => {
-                self.sheet.column_width(self.address.col()).to_string()
+                self.sheet.column_width(self.view.address.col()).to_string()
             }
             Prompt::Width { global: true } => "9".to_owned(),
             Prompt::Decimals(format) => format
-                .precision(self.sheet.cell(self.address).map(|cell| cell.format))
+                .precision(self.sheet.cell(self.view.address).map(|cell| cell.format))
                 .to_string(),
             Prompt::Save => self
                 .file
@@ -591,6 +493,9 @@ impl Session {
                 .get(&mut self.query)
                 .or_else(|| self.range_anchor.map(|_| self.active_range()))
                 .map_or_else(String::new, |range| range.to_string()),
+            Prompt::PrintBorder(border) => (*border.range(&mut self.print.format))
+                .or_else(|| self.range_anchor.map(|_| self.active_range()))
+                .map_or_else(String::new, |range| range.to_string()),
             Prompt::PrintHeader => self.print.format.header.clone(),
             Prompt::PrintFooter => self.print.format.footer.clone(),
             Prompt::PrintMargin(margin) => margin.get(&self.print.format).to_string(),
@@ -617,26 +522,32 @@ impl Session {
 
         let arrow = is_arrow(code);
         let pointing = entry.point.is_some();
-        if (arrow && (pointing || entry.expects_point())) || (pointing && code == Char('.')) {
+        let switch_window = code == F(6) && pointing && self.window.is_some();
+        if (arrow && (pointing || entry.expects_point()))
+            || (pointing && code == Char('.'))
+            || switch_window
+        {
             if entry.replace_on_type {
                 entry.text.clear();
                 entry.cursor = 0;
                 entry.replace_on_type = false;
             }
             let point = entry.point.get_or_insert(Point {
-                origin: (self.address, self.left, self.top),
+                origin: (self.view, self.window),
                 anchor: None,
                 start: entry.cursor,
                 end: entry.cursor,
             });
             if arrow {
                 self.navigate(code);
+            } else if switch_window {
+                self.switch_window();
             } else {
-                point.anchor.get_or_insert(self.address);
+                point.anchor.get_or_insert(self.view.address);
             }
             let reference = point.anchor.map_or_else(
-                || self.address.to_string(),
-                |start| format!("{start}..{}", self.address),
+                || self.view.address.to_string(),
+                |start| format!("{start}..{}", self.view.address),
             );
             entry.text.splice(point.start..point.end, reference.chars());
             point.end = point.start + reference.len();
@@ -646,7 +557,7 @@ impl Session {
             return;
         }
         if let Some(point) = entry.point.take() {
-            (self.address, self.left, self.top) = point.origin;
+            (self.view, self.window) = point.origin;
         }
         if code == Esc {
             if matches!(entry.prompt, Prompt::MacroInput { .. }) {
@@ -694,15 +605,15 @@ impl Session {
                 }
                 if text.is_empty() {
                     if !matches!(mode, EntryMode::Edit { opaque: true, .. }) {
-                        self.modified |= self.sheet.cell(self.address).is_some();
-                        self.sheet.erase_cell(self.address);
+                        self.modified |= self.sheet.cell(self.view.address).is_some();
+                        self.sheet.erase_cell(self.view.address);
                     }
                 } else {
                     if !matches!(mode, EntryMode::Edit { formula: true, .. })
-                        || self.sheet.enter_formula(self.address, &text).is_err()
+                        || self.sheet.enter_formula(self.view.address, &text).is_err()
                     {
                         self.sheet
-                            .enter(self.address, &text)
+                            .enter(self.view.address, &text)
                             .map_err(|error| error.to_string())?;
                     }
                     self.modified = true;
@@ -797,9 +708,9 @@ impl Session {
                 if global {
                     self.sheet.set_global_width(width);
                 } else {
-                    self.sheet.set_column_width(self.address.col(), width);
+                    self.sheet.set_column_width(self.view.address.col(), width);
                 }
-                self.select(self.address);
+                self.select(self.view.address);
                 self.modified = true;
             }
             Prompt::Decimals(format) => {
@@ -913,7 +824,7 @@ impl Session {
                 let range = (!entry.detail.is_empty()).then_some(entry.detail.as_str());
                 let changed = self
                     .sheet
-                    .combine_file(&path, range, self.address, mode)
+                    .combine_file(&path, range, self.view.address, mode)
                     .map_err(|err| error(&err))?;
                 self.modified |= changed;
                 self.range_anchor = None;
@@ -964,6 +875,11 @@ impl Session {
             }
             Prompt::PrintRange => {
                 self.print.range = Some(parse_range(&text)?);
+                return Ok(Mode::Menu);
+            }
+            Prompt::PrintBorder(border) => {
+                let range = self.resolve_range(&text).or_else(|_| border.parse(&text))?;
+                *border.range(&mut self.print.format) = Some(range);
                 return Ok(Mode::Menu);
             }
             Prompt::PrintHeader => {
@@ -1145,6 +1061,7 @@ impl Session {
                             self.query = Query::default();
                             self.graph = GraphSettings::default();
                             self.print = PrintSettings::default();
+                            self.window = None;
                             self.navigate(Home);
                             self.close_menu();
                             return;
@@ -1211,12 +1128,12 @@ impl Session {
                 Mode::Graph => unreachable!(),
             }
         };
-        let cell = self.sheet.cell(self.address);
+        let cell = self.sheet.cell(self.view.address);
         let content = cell
             .and_then(|cell| cell.content.as_ref())
             .map_or_else(String::new, CellContent::raw);
         let format = cell.map_or(Format::General, |cell| cell.format);
-        let mut readout = format!("{}:", self.address);
+        let mut readout = format!("{}:", self.view.address);
         if format != Format::General {
             readout.push_str(&format!(" ({})", format.indicator()));
         }
@@ -1229,7 +1146,7 @@ impl Session {
         screen.write_str(
             0,
             WIDTH_AT,
-            &format!("Width {}", self.sheet.column_width(self.address.col())),
+            &format!("Width {}", self.sheet.column_width(self.view.address.col())),
             TEXT,
         );
         screen.write_str(
@@ -1276,55 +1193,6 @@ impl Session {
         }
     }
 
-    fn draw_grid(&self, screen: &mut ScreenBuffer) {
-        screen.clear_region(HEADING, 0, HEADING, COLS - 1, HEADER);
-        screen.clear_region(FIRST_ROW, 0, STATUS - 1, GUTTER - 1, HEADER);
-
-        for (offset, row) in self.visible_rows().enumerate() {
-            screen.write_str(FIRST_ROW + offset, 0, &format!("{:>4}", row + 1), HEADER);
-        }
-
-        let selection = match &self.mode {
-            Mode::Input(entry) => entry
-                .point
-                .as_ref()
-                .and_then(|point| point.anchor)
-                .map_or_else(
-                    || self.active_range(),
-                    |anchor| CellRange::new(anchor, self.address),
-                ),
-            _ => self.active_range(),
-        };
-        for (col, start, width) in self.visible_columns() {
-            let heading = Address::new(col, 0).unwrap().column_name();
-            let heading: String = heading.chars().take(width).collect();
-            screen.write_str(
-                HEADING,
-                start + (width - heading.len()) / 2,
-                &heading,
-                HEADER,
-            );
-            for (offset, row) in self.visible_rows().enumerate() {
-                let address = Address::new(col, row).unwrap();
-                let row = FIRST_ROW + offset;
-                let attr = if selection.contains(address) {
-                    screen.clear_region(row, start, row, start + width - 1, SELECTED);
-                    if address == self.address {
-                        screen.set_cursor(row, start);
-                    }
-                    SELECTED
-                } else {
-                    TEXT
-                };
-                if let Some(cell) = self.sheet.cell(address)
-                    && let Some((text, padding)) = cell.display_field(width)
-                {
-                    screen.write_str(row, start + padding, &text, attr);
-                }
-            }
-        }
-    }
-
     fn draw_status(&self, screen: &mut ScreenBuffer) {
         screen.clear_region(STATUS, 0, STATUS, COLS - 1, HEADER);
         let name = self.file.as_deref().map_or("Untitled".into(), filename);
@@ -1361,12 +1229,6 @@ fn title_range(current: &Range<u16>, start: u16, end: u16) -> Range<u16> {
         start
     };
     if start < end { start..end } else { 0..0 }
-}
-
-fn title_and_scroll(titles: &Range<u16>, start: u16, end: u16) -> impl Iterator<Item = u16> {
-    titles
-        .clone()
-        .chain((start..end).filter(|index| !titles.contains(index)))
 }
 
 fn filename(path: &Path) -> std::borrow::Cow<'_, str> {
@@ -1484,6 +1346,7 @@ enum Prompt {
     DistributionBins(CellRange),
     PrintFilename,
     PrintRange,
+    PrintBorder(PrintBorder),
     PrintHeader,
     PrintFooter,
     PrintMargin(Margin),
@@ -1564,6 +1427,10 @@ impl Prompt {
             Self::DistributionBins(_) => "Bin-Range. Enter a column of ascending numeric limits.",
             Self::PrintFilename => "Enter a report filename. The default extension is .prn.",
             Self::PrintRange => "Enter a cell or range to print, such as A1..D10.",
+            Self::PrintBorder(PrintBorder::Columns) => {
+                "Enter a range of border columns, such as A..B."
+            }
+            Self::PrintBorder(PrintBorder::Rows) => "Enter a range of border rows, such as 1..2.",
             Self::PrintHeader => {
                 "Enter header text. # inserts a page number, @ a date, and | aligns."
             }
@@ -1625,7 +1492,7 @@ struct Entry {
 }
 
 struct Point {
-    origin: (Address, u16, u16),
+    origin: (Viewport, Option<Window>),
     anchor: Option<Address>,
     start: usize,
     end: usize,
@@ -1663,6 +1530,7 @@ impl Entry {
                 | Prompt::TableInput(_)
                 | Prompt::GraphRange(_)
                 | Prompt::XtractRange(_)
+                | Prompt::PrintBorder(_)
                 | Prompt::DistributionValues
                 | Prompt::DistributionBins(_)
         ) {
@@ -1818,6 +1686,7 @@ enum Action {
     EraseRange,
     EraseSheet,
     Titles(TitleCommand),
+    Window(WindowCommand),
     Recalculation(Recalculation),
     FormatGeneral,
     AlignLabel(char),
@@ -1836,6 +1705,9 @@ enum Action {
     PrintUnavailable,
     PrintConfirm(bool),
     PrintClear(PrintClear),
+    PrintNoMargins,
+    PrintContent(bool),
+    PrintFormatted(bool),
     PrintGo,
     Back,
     Cancel,
@@ -1847,7 +1719,39 @@ enum Action {
 enum PrintClear {
     All,
     Range,
+    Borders,
     Format,
+}
+
+#[derive(Clone, Copy)]
+enum PrintBorder {
+    Columns,
+    Rows,
+}
+
+impl PrintBorder {
+    fn range(self, format: &mut PrintFormat) -> &mut Option<CellRange> {
+        match self {
+            Self::Columns => &mut format.border_columns,
+            Self::Rows => &mut format.border_rows,
+        }
+    }
+
+    fn parse(self, text: &str) -> Result<CellRange, String> {
+        let text = text.trim();
+        let (first, last) = text.split_once("..").unwrap_or((text, text));
+        let address = |part: &str| match self {
+            Self::Columns => Address::from_names(part.trim(), "1"),
+            Self::Rows => Address::from_names("A", part.trim()),
+        };
+        match (address(first), address(last)) {
+            (Some(first), Some(last)) => Ok(CellRange::new(first, last)),
+            _ => Err(match self {
+                Self::Columns => "Enter cells or columns such as A1..B1 or A..B".to_owned(),
+                Self::Rows => "Enter cells or rows such as A1..A2 or 1..2".to_owned(),
+            }),
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -1895,7 +1799,7 @@ impl MenuCursor {
 const ROOT: &[MenuItem] = &[
     MenuItem::new(
         "Worksheet",
-        "Column  Global  Erase  Titles",
+        "Column  Global  Erase  Titles  Window",
         Action::Submenu(WORKSHEET),
     ),
     MenuItem::new(
@@ -2009,6 +1913,37 @@ const WORKSHEET: &[MenuItem] = &[
                 "Clear",
                 "Release worksheet titles.",
                 Action::Titles(TitleCommand::Clear),
+            ),
+        ]),
+    ),
+    MenuItem::new(
+        "Window",
+        "Horizontal  Vertical  Sync  Unsync  Clear",
+        Action::Submenu(&[
+            MenuItem::new(
+                "Horizontal",
+                "Start the lower window at the cell pointer's row.",
+                Action::Window(WindowCommand::Horizontal),
+            ),
+            MenuItem::new(
+                "Vertical",
+                "Start the right window at the cell pointer's column.",
+                Action::Window(WindowCommand::Vertical),
+            ),
+            MenuItem::new(
+                "Sync",
+                "Scroll together along the shared axis.",
+                Action::Window(WindowCommand::Sync),
+            ),
+            MenuItem::new(
+                "Unsync",
+                "Scroll each window independently.",
+                Action::Window(WindowCommand::Unsync),
+            ),
+            MenuItem::new(
+                "Clear",
+                "Return to one worksheet window.",
+                Action::Window(WindowCommand::Clear),
             ),
         ]),
     ),
@@ -2248,10 +2183,14 @@ static PRINT_FILE: &[MenuItem] = &[
     ),
     MenuItem::new(
         "Options",
-        "Header  Footer  Margins  Quit",
+        "Header  Footer  Margins  Borders  Pg-Length  Other  Quit",
         Action::Submenu(PRINT_OPTIONS),
     ),
-    MenuItem::new("Clear", "All  Range  Format", Action::Submenu(PRINT_CLEAR)),
+    MenuItem::new(
+        "Clear",
+        "All  Range  Borders  Format",
+        Action::Submenu(PRINT_CLEAR),
+    ),
     MenuItem::new("Go", "Write the report to the print file.", Action::PrintGo),
     MenuItem::new("Quit", "Return to the worksheet.", Action::Cancel),
 ];
@@ -2269,13 +2208,66 @@ const PRINT_OPTIONS: &[MenuItem] = &[
     ),
     MenuItem::new(
         "Margins",
-        "Left  Right  Top  Bottom  Pg-Length  Quit",
+        "Left  Right  Top  Bottom  None  Quit",
         Action::Submenu(PRINT_MARGINS),
+    ),
+    MenuItem::new(
+        "Borders",
+        "Columns  Rows  Quit",
+        Action::Submenu(PRINT_BORDERS),
+    ),
+    MenuItem::new(
+        "Pg-Length",
+        "Set the page length.",
+        Action::Prompt(Prompt::PrintMargin(Margin::PageLength)),
+    ),
+    MenuItem::new(
+        "Other",
+        "As-Displayed  Cell-Formulas  Formatted  Unformatted",
+        Action::Submenu(PRINT_OTHER),
     ),
     MenuItem::new("Quit", "Return to Print File.", Action::Back),
 ];
 
-const PRINT_MARGINS: &[MenuItem] = &[
+const PRINT_BORDERS: &[MenuItem] = &[
+    MenuItem::new(
+        "Columns",
+        "Repeat selected columns to the left of the report.",
+        Action::Prompt(Prompt::PrintBorder(PrintBorder::Columns)),
+    ),
+    MenuItem::new(
+        "Rows",
+        "Repeat selected rows at the top of the report.",
+        Action::Prompt(Prompt::PrintBorder(PrintBorder::Rows)),
+    ),
+    MenuItem::new("Quit", "Return to Options.", Action::Back),
+];
+
+const PRINT_OTHER: &[MenuItem] = &[
+    MenuItem::new(
+        "As-Displayed",
+        "Print values as displayed in the worksheet.",
+        Action::PrintContent(false),
+    ),
+    MenuItem::new(
+        "Cell-Formulas",
+        "List cell addresses and source contents.",
+        Action::PrintContent(true),
+    ),
+    MenuItem::new(
+        "Formatted",
+        "Print with page breaks, headers, footers, and vertical margins.",
+        Action::PrintFormatted(true),
+    ),
+    MenuItem::new(
+        "Unformatted",
+        "Print continuous text with horizontal margins.",
+        Action::PrintFormatted(false),
+    ),
+    MenuItem::new("Quit", "Return to Options.", Action::Back),
+];
+
+static PRINT_MARGINS: &[MenuItem] = &[
     MenuItem::new(
         "Left",
         "Set the left margin.",
@@ -2297,9 +2289,9 @@ const PRINT_MARGINS: &[MenuItem] = &[
         Action::Prompt(Prompt::PrintMargin(Margin::Bottom)),
     ),
     MenuItem::new(
-        "Pg-Length",
-        "Set the page length.",
-        Action::Prompt(Prompt::PrintMargin(Margin::PageLength)),
+        "None",
+        "Set left, top, and bottom to zero and right to 1000.",
+        Action::PrintNoMargins,
     ),
     MenuItem::new("Quit", "Return to Options.", Action::Back),
 ];
@@ -2314,6 +2306,11 @@ const PRINT_CLEAR: &[MenuItem] = &[
         "Range",
         "Clear the print range.",
         Action::PrintClear(PrintClear::Range),
+    ),
+    MenuItem::new(
+        "Borders",
+        "Clear the repeating columns and rows.",
+        Action::PrintClear(PrintClear::Borders),
     ),
     MenuItem::new(
         "Format",

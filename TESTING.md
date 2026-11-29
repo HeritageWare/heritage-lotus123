@@ -29,6 +29,7 @@ Run individual workflows from the repository root.
 | Data Query Extract and Find with AND and OR criteria | `cargo test --workspace data_query` |
 | Stage 4F functions, WK1 opcodes and settings, pinned titles, and F9 | `cargo test --workspace stage_4f` |
 | Stage 5I two-key sort, value copy, transpose, sensitivity tables, and graph preview | `cargo test --workspace stage_5i` |
+| Stage 8F Print File Options and Worksheet Window panes | `cargo test --workspace stage_8f` |
 
 ## Terminal check
 
@@ -78,6 +79,11 @@ cd fixtures
 - With `+E1*E1` in B1, `+E1+10` in C1, 2 in A2, and 4 in A3, type `/DT1`, enter `A1..C3`, then enter `E1`. B2..C3 shows `4 12` and `16 14`. E1 retains its original contents.
 - With labels in A1..A3 and numbers in B1..B3, type `/GTB` for Bar. Set X to A1..A3 and A to B1..B3. Under Options → Titles, set First, then return to Graph and select View. Check the title, labels, and bars. Press any key and then F10 to reopen the same preview.
 
+## Stage 8F terminal checks
+
+- Print a range spanning several pages. Set Options → Borders to repeat a column and row, set a short Pg-Length, and use `Inventory|@|Page #` for the header. Check the borders, date, and page number. Select Cell-Formulas and Unformatted under Other, then print again and inspect the source entries and continuous DOS text.
+- Move the cell pointer away from the first visible row or column and open `/Worksheet Window Horizontal` or `Vertical`. Press F6 to switch panes. Use Tab after a horizontal split or Page Down after a vertical split to check synchronized scrolling. Choose Unsync and repeat the move to check independent scrolling. Choose Clear and check that the active cell remains selected.
+
 ## Scope and evidence
 
 Stage 2E (B-P3) covers WK1 `0x0406` calculation and import, string formulas and their stored results, and formatted `/Print File` output. Unsupported formulas retain their raw tokens and cached values through save. Print replay covers CP437 and CRLF output, alignment, pagination, print settings, existing-file handling, filename scope, and preservation of an existing report when rendering fails. Stage 3E adds sheet names, label macros, Data Fill, and Data Query for the DOS Release 2.3 target. Unit tests and headless replays cover these workflows using synthetic inputs. [WK1 record and opcode profile](specs/wk1.md) · [Print File limits](README.md#compatibility-and-limits)
@@ -87,5 +93,7 @@ Stage 4F adds the documented formula families, pinned titles, and manual recalcu
 Stage 5I has implementation-only evidence from synthetic unit tests and headless replays for the DOS Release 2.3 target. The published Release 3 reference provides comparison evidence for the secondary sort key, current-value copies, transpose, single-input table layout, and graph workflow. The CP437 chart renderer is specific to the terminal implementation. Native Release 2.3 comparison remains unverified for these commands. [Lotus 1-2-3 Release 3 Reference Manual](https://archive.org/details/lotus-1-2-3-release-3-reference-manual-1989)
 
 Stage 7F uses synthetic worksheets and headless replays for the DOS Release 2.3 target. The published Release 3 reference (pp. 2-11–12, 2-125–130, and 2-146–147) provides comparison evidence for Distribution intervals and overflow, Combine operations and prompts, and Xtract modes and relocation. Native DOS Release 2.3 behavior and WK1 interchange for these commands remain unverified. [Lotus 1-2-3 Release 3 Reference Manual](https://archive.org/details/lotus-1-2-3-release-3-reference-manual-1989)
+
+Stage 8F uses synthetic reports and headless replays for the DOS Release 2.3 target. The published Release 3 reference (pp. 2-211, 2-226–235, and 2-308–311) supplies comparison evidence for print settings and window behavior. The split window is session state. Native Release 2.3 execution remains unverified. [Lotus 1-2-3 Release 3 Reference Manual](https://archive.org/details/lotus-1-2-3-release-3-reference-manual-1989)
 
 The on-disk layout tests use synthetic inputs and public format references. Selected numeric WK1 formula cache cases have reference comparisons for the DOS Release 2.x profile. Stage 2E and Stage 3E workflows have implementation-only evidence from replay. The Stage 3E NAME payload and absolute RPN coordinates have public reader comparison evidence. Native Release 2.3 execution and round-trip interchange for these workflows remain unverified. The published Release 3 reference describes the string functions, string concatenation, and formatted print settings used for comparison. [Lotus 1-2-3 Release 3 Reference Manual](https://archive.org/details/lotus-1-2-3-release-3-reference-manual-1989) · [Foundation conformance and CI plan](https://github.com/heritageware/foundation/blob/main/CONFORMANCE.md)

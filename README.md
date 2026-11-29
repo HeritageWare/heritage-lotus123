@@ -29,6 +29,7 @@ The worksheet starts at A1. Enter `8` in A1 and press Down to confirm and select
 | Shift+arrow | Extend the worksheet selection for a range command |
 | F2 | Edit the current cell. Left, Right, Home, End, Backspace, and Delete edit the buffer |
 | Esc | Cancel input or back up one menu level |
+| F6 | Switch the cell pointer between split worksheet windows |
 | F9 | Recalculate the worksheet |
 | F10 | Preview the current graph. Press any key to return |
 | Alt+A through Alt+Z | Run the corresponding worksheet macro in READY mode |
@@ -38,6 +39,7 @@ The worksheet starts at A1. Enter `8` in A1 and press Down to confirm and select
 
 - `/Worksheet Column Set-Width` sets the active column width. `/Worksheet Global Column-Width` sets all widths. `/Worksheet Erase Yes` starts a blank worksheet.
 - `/Worksheet Titles` pins the visible rows above the cell pointer with Horizontal, the visible columns to its left with Vertical, or both with Both. Clear releases the titles. WK1 Save and Retrieve carry the title settings.
+- `/Worksheet Window` splits the grid at the cell pointer. Horizontal starts the lower pane at the current row, and Vertical starts the right pane at the current column. F6 switches panes. Sync shares column scrolling for a horizontal split and row scrolling for a vertical split. Unsync gives each pane independent scrolling. Clear returns to one window at the active cell. The split lives in the session.
 - `/Worksheet Global Recalculation` defaults to Automatic. In Manual, edits show `CALC` and formulas keep their cached results. F9 or the macro command `{CALC}` refreshes the results and clears the indicator. Selecting Automatic also refreshes the results. Manual mode and the last saved results are restored from WK1.
 - `/Range Erase`, `/Range Format`, and `/Range Label` apply to the selected rectangle or the active cell. To select by address, open `/Range`, press period, type a range such as `A1..C4`, and press Enter before choosing the command. Formats are General, Fixed, Currency, and Percent. Label alignment offers Left, Right, and Center.
 - `/Range Value` and `/Range Transpose` prompt for a source range and the top-left destination cell. Both copy labels, formats, and current formula results. Transpose swaps rows and columns. In Manual mode, press F9 before copying to use the latest results. To freeze formulas in place with Value, accept the source's top-left cell as the destination.
@@ -84,9 +86,12 @@ Enter `Café` in A1 and `+"Item: "&A1` in B1. The grid left-aligns the result an
 
 After selecting `/Print File` and entering a filename, select Range and enter a cell or rectangle such as `A1..D10`. Use Options → Header or Footer to edit the line that appears on each page. For example, `Inventory|@|Page #` prints a left-aligned title, the centered local date, and a right-aligned page number starting at 1.
 
-Options → Margins contains Left, Right, Top, Bottom, and Pg-Length. Left and Right are character positions from the left edge, with defaults of 4 and 76. Top and Bottom default to two lines each. The page defaults to 66 lines. Clear → Range clears the rectangle, Clear → Format restores margins and page length, and Clear → All resets both along with the header and footer.
+- Options → Margins sets Left, Right, Top, and Bottom. Left and Right are character positions from the left edge and default to 4 and 76. Top and Bottom default to two lines each. None sets Left, Top, and Bottom to 0 and Right to 1000. Options → Pg-Length sets page length and defaults to 66 lines.
+- Options → Borders repeats Columns on the left and Rows at the top of each page. For example, select `B2..D20` as the print range and enter `A` for Columns and `1` for Rows to repeat its headings.
+- Options → Other has two independent settings. As-Displayed uses worksheet widths, numeric formats, and label alignments. Cell-Formulas lists cell addresses, format and protection indicators, and source entries, skipping borders. Formatted adds page spacing, headers, footers, and vertical margins. Unformatted keeps the horizontal margins and writes continuous text.
+- Clear → Range clears the rectangle, Clear → Borders clears both repeating axes, and Clear → Format restores margins and page length. Clear → All restores all print defaults.
 
-Go publishes the complete CP437 report with DOS line endings and reports the filename on the status line. The report uses worksheet widths, numeric formats, and label alignments, and paginates tall or wide ranges. Each column must fit between the left and right margins. Another Go in the same menu writes a new report to the selected filename.
+Go publishes a CP437 report with DOS line endings and reports the filename on the status line. In As-Displayed mode, each data column must fit between the horizontal margins alongside any repeating columns. Another Go writes a new report to the selected filename.
 
 ## Named ranges and worksheet macros
 
@@ -134,7 +139,7 @@ cargo run --locked -- wk1 formulas fixtures/demo.wk1
 
 Interactive import and save cover WK1 `0x0406`, CP437 text, the cell types and formats above, and column widths within the terminal grid. Supported RPN formulas open as editable Lotus text and recalculate when inputs change. Formulas with unsupported bytecode retain their stored cache and original tokens. This writer uses the Stage 2E string record and concatenation opcodes. Their interoperability with Lotus DOS remains unverified. [WK1 opcode evidence](specs/wk1.md)
 
-Print File supports one rectangular range per report, filenames directly in the working directory, and the `#`, `@`, and `|` fields. Printer control, report append, named or multiple print ranges, headers linked to cells, custom starting page numbers, and unformatted output remain outside this stage. Macro support covers the listed commands, with no automatic startup macros or nested macro calls. Query uses exact text and typed comparisons with literal operands, including criteria cells that return a number or text from a formula. General per-record criterion formulas and persistence of Query settings remain outside scope. The graph preview uses character cells and keeps graph settings for the open session. Other graph types, automatic graph selection, graph export and WK1 graph settings, WYSIWYG, later workbook formats, and `/System` remain outside scope. [Testing](TESTING.md) · [EPA PC TAP report, December 1991](https://archive.org/details/bitsavers_usepapctap14Lotus123forDOS2.3finalissue199112_1031153)
+Print File supports one rectangular range per report, filenames directly in the working directory, and the `#`, `@`, and `|` fields. Printer control, report append, named or multiple print ranges, headers linked to cells, and custom starting page numbers remain outside scope. Macro support covers the listed commands, with no automatic startup macros or nested macro calls. Query uses exact text and typed comparisons with literal operands, including criteria cells that return a number or text from a formula. General per-record criterion formulas and persistence of Query settings remain outside scope. The graph preview uses character cells and keeps graph settings for the open session. Other graph types, automatic graph selection, graph export and WK1 graph settings, WYSIWYG, later workbook formats, and `/System` remain outside scope. [Testing](TESTING.md) · [EPA PC TAP report, December 1991](https://archive.org/details/bitsavers_usepapctap14Lotus123forDOS2.3finalissue199112_1031153)
 
 This project is independent of the original vendors. Product names identify historical compatibility targets. [Foundation roadmap](https://github.com/heritageware/foundation/blob/main/ROADMAP.md) · [Compatibility policy](https://github.com/heritageware/foundation/blob/main/COMPATIBILITY.md)
 

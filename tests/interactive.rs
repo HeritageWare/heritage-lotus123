@@ -1143,6 +1143,84 @@ fn print_file_clear_resets_range_and_format_independently() {
 }
 
 #[test]
+fn stage_8f_print_file_repeats_and_clears_page_borders() {
+    let workspace = Workspace::new();
+    let script = concat!(
+        "TEXT:/wgc\nTEXT:6\nENTER\n",
+        "TEXT:Corner\nRIGHT\nTEXT:First\nRIGHT\nTEXT:Second\nENTER\n",
+        "HOME\nDOWN\nTEXT:R2\nRIGHT\nTEXT:X2\nRIGHT\nTEXT:Y2\nENTER\n",
+        "HOME\nDOWN\nDOWN\nTEXT:R3\nRIGHT\nTEXT:X3\nRIGHT\nTEXT:Y3\nENTER\n",
+        "TEXT:/pf\nTEXT:report\nENTER\nR\nTEXT:B2..C3\nENTER\n",
+        "TEXT:oh\nTEXT:L|#|R\nENTER\nF\nTEXT:||#\nENTER\n",
+        "TEXT:mnr\nTEXT:12\nENTER\nTEXT:qp\nTEXT:8\nENTER\n",
+        "TEXT:bc\nTEXT:A\nENTER\nR\nTEXT:1\nENTER\nTEXT:qqg",
+    );
+    let screen = workspace.run(script, None);
+    assert!(screen[24].contains("Printed report.prn"), "{}", screen[24]);
+    let report = fs::read_to_string(workspace.0.join("report.prn")).unwrap();
+    let lines = report.lines().collect::<Vec<_>>();
+    assert_eq!(lines.len(), 32);
+    for (page, (border, data)) in [
+        ("CornerFirst", "R2    X2"),
+        ("CornerFirst", "R3    X3"),
+        ("CornerSecond", "R2    Y2"),
+        ("CornerSecond", "R3    Y3"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        assert_eq!(lines[8 * page], format!("L    {}     R", page + 1));
+        assert_eq!(lines[8 * page + 3], border);
+        assert_eq!(lines[8 * page + 4], data);
+        assert_eq!(lines[8 * page + 7], format!("{:>12}", page + 1));
+    }
+
+    let script = script.replace("TEXT:report", "TEXT:cleared");
+    workspace.run(&format!("{script}\nTEXT:cbg"), None);
+    let cleared = fs::read_to_string(workspace.0.join("cleared.prn")).unwrap();
+    assert_eq!(cleared.lines().count(), 8);
+    assert_eq!(cleared.lines().nth(3), Some("X2    Y2"));
+    assert_eq!(cleared.lines().nth(4), Some("X3    Y3"));
+}
+
+#[test]
+fn stage_8f_print_file_combines_and_switches_other_modes() {
+    let workspace = Workspace::new();
+    let script = concat!(
+        "TEXT:12.5\nENTER\nTEXT:/rfc\nTEXT:2\nENTER\n",
+        "RIGHT\nTEXT:+A1*2\nENTER\nHOME\nDOWN\nTEXT:^Tea\nENTER\n",
+        "TEXT:/pf\nTEXT:raw\nENTER\nR\nTEXT:A1..B2\nENTER\n",
+        "TEXT:oh\nTEXT:Inventory #\nENTER\nF\nTEXT:||End #\nENTER\n",
+        "TEXT:mnqo\n",
+    );
+    let options = workspace.run(script, None);
+    assert_eq!(
+        options[1].trim_end(),
+        "As-Displayed  Cell-Formulas  Formatted  Unformatted  Quit"
+    );
+    let screen = workspace.run(
+        &format!(
+            "{script}TEXT:couqgq/pf\nTEXT:values\nENTER\nTEXT:ooaqgq/pf\nTEXT:paged\nENTER\nTEXT:oocofqg"
+        ),
+        None,
+    );
+    assert!(screen[24].contains("Printed paged.prn"));
+    assert_eq!(
+        fs::read(workspace.0.join("raw.prn")).unwrap(),
+        b"A1: [C2] U 12.5\r\nB1: [G] U +A1*2\r\nA2: [G] U ^Tea\r\n"
+    );
+    assert_eq!(
+        fs::read(workspace.0.join("values.prn")).unwrap(),
+        b"   $12.50       25\r\n   Tea\r\n"
+    );
+    let paged = fs::read_to_string(workspace.0.join("paged.prn")).unwrap();
+    assert_eq!(paged.lines().count(), 66);
+    assert_eq!(paged.lines().next(), Some("Inventory 1"));
+    assert_eq!(paged.lines().nth(4), Some("B1: [G] U +A1*2"));
+    assert!(paged.lines().last().unwrap().ends_with("End 1"));
+}
+
+#[test]
 fn range_names_and_named_formulas_survive_file_save_and_retrieve() {
     let workspace = Workspace::new();
     let lines = workspace.run(
@@ -1383,6 +1461,86 @@ fn stage_4f_worksheet_titles_support_each_axis_and_retrieve() {
     assert_eq!(&retrieved[5][..4], "  41");
     assert_eq!(retrieved[3][5..14].trim(), "I");
     assert_eq!(retrieved[3][14..23].trim(), "Q");
+}
+
+#[test]
+fn stage_8f_horizontal_window_syncs_columns_and_clears_to_the_active_pane() {
+    let workspace = Workspace::new();
+    let split = "DOWN\nDOWN\nDOWN\nTEXT:/wwh";
+    let screen = workspace.run(split, None);
+    assert!(screen[0].starts_with("A4:"));
+    assert!(screen[3].starts_with('1'));
+    assert!(screen[7].starts_with('2'));
+    assert_eq!(&screen[6][..4], "   3");
+    assert_eq!(&screen[8][..4], "   4");
+
+    let sync = format!("{split}\nF6\nTAB");
+    let screen = workspace.run(&sync, None);
+    assert!(screen[0].starts_with("I3:"));
+    assert_eq!(screen[3][5..14].trim(), "I");
+    assert_eq!(screen[7][5..14].trim(), "I");
+
+    let independent = format!("{sync}\nTEXT:/wwu\nTAB\nF6\nPGDN");
+    let screen = workspace.run(&independent, None);
+    assert!(screen[0].starts_with("I20:"));
+    assert_eq!(screen[3][5..14].trim(), "Q");
+    assert_eq!(screen[7][5..14].trim(), "I");
+    assert_eq!(&screen[4][..4], "   1");
+    assert_eq!(&screen[8][..4], "  20");
+
+    let sync_again = format!("{independent}\nF6\nTEXT:/wws");
+    let screen = workspace.run(&sync_again, None);
+    assert!(screen[0].starts_with("Q3:"));
+    assert_eq!(screen[7][5..14].trim(), "Q");
+
+    let screen = workspace.run(&format!("{sync_again}\nF6\nTEXT:/wwc\nF6"), None);
+    assert!(screen[0].starts_with("Q20:"));
+    assert_eq!(screen[3][5..14].trim(), "Q");
+    assert_eq!(&screen[4][..4], "  20");
+    assert_eq!(&screen[7][..4], "  23");
+}
+
+#[test]
+fn stage_8f_vertical_window_syncs_rows_and_highlights_only_the_active_pane() {
+    let mut backend = HeadlessBackend::with_keys(
+        parse_scripted_keys("RIGHT\nRIGHT\nTEXT:/wwv\nF6\nPGDN\nTEXT:/wwu\nPGDN\nF6").unwrap(),
+    );
+    Session::new(Sheet::default(), None)
+        .run(&mut backend)
+        .unwrap();
+    let frames = backend.frames();
+    let split = &frames[6];
+    let lines = split.render_text_lines();
+    assert!(lines[0].starts_with("C1:"));
+    assert_eq!(lines[3][5..14].trim(), "A");
+    assert_eq!(lines[3][28..37].trim(), "C");
+    assert_eq!(split.cell(4, 14).unwrap().attr.bg(), Color::Black);
+    assert_eq!(split.cell(4, 28).unwrap().attr.bg(), Color::LightGray);
+
+    let synced = &frames[8];
+    let lines = synced.render_text_lines();
+    assert!(lines[0].starts_with("B21:"));
+    assert_eq!(&lines[4][..4], "  21");
+    assert_eq!(&lines[4][23..27], "  21");
+    assert_eq!(synced.cell(4, 14).unwrap().attr.bg(), Color::LightGray);
+    assert_eq!(synced.cell(4, 28).unwrap().attr.bg(), Color::Black);
+
+    let independent = frames.last().unwrap().render_text_lines();
+    assert!(independent[0].starts_with("C21:"));
+    assert_eq!(&independent[4][..4], "  41");
+    assert_eq!(&independent[4][23..27], "  21");
+}
+
+#[test]
+fn stage_8f_window_switch_in_point_mode_references_the_other_pane() {
+    let workspace = Workspace::new();
+    let screen = workspace.run(
+        "DOWN\nDOWN\nTEXT:7\nENTER\nDOWN\nTEXT:/wwh\n+\nDOWN\nF6\nENTER",
+        None,
+    );
+    assert!(screen[0].starts_with("A4: +A3"));
+    assert!(screen[0].ends_with("READY"));
+    assert_eq!(screen[8][5..14].trim(), "7");
 }
 
 #[test]
