@@ -1,0 +1,457 @@
+//! Formula bytecode for the WK1 0x0406 profile.
+
+use heritage_dos_console::{CodePage, decode_byte};
+
+use super::{
+    Aggregate, Argument, Binary, CalcValue, Expr, Formula, MAX_SOURCE_BYTES, MAX_TOKENS,
+    ParseError, Reference, Unary,
+};
+use crate::sheet::{Address, COLUMNS, ROWS};
+use crate::wk1::{encode_text, small_integer};
+
+const NUMBER: u8 = 0x00;
+const CELL: u8 = 0x01;
+const RANGE: u8 = 0x02;
+const END: u8 = 0x03;
+const GROUP: u8 = 0x04;
+const INTEGER: u8 = 0x05;
+const STRING: u8 = 0x06;
+const NEGATIVE: u8 = 0x08;
+const POSITIVE: u8 = 0x17;
+const NA: u8 = 0x1f;
+const ERR: u8 = 0x20;
+const ABS: u8 = 0x21;
+const INT: u8 = 0x22;
+const IF: u8 = 0x3b;
+const ROUND: u8 = 0x3f;
+const AGGREGATES: [(Aggregate, &str); 5] = [
+    (Aggregate::Sum, "@SUM"),
+    (Aggregate::Avg, "@AVG"),
+    (Aggregate::Count, "@COUNT"),
+    (Aggregate::Min, "@MIN"),
+    (Aggregate::Max, "@MAX"),
+];
+const FIRST_AGGREGATE: u8 = 0x50;
+
+const OPERATORS: [(Binary, &str); 11] = [
+    (Binary::Add, "+"),
+    (Binary::Sub, "-"),
+    (Binary::Mul, "*"),
+    (Binary::Div, "/"),
+    (Binary::Pow, "^"),
+    (Binary::Equal, "="),
+    (Binary::NotEqual, "<>"),
+    (Binary::LessEqual, "<="),
+    (Binary::GreaterEqual, ">="),
+    (Binary::Less, "<"),
+    (Binary::Greater, ">"),
+];
+const FIRST_OPERATOR: u8 = 0x09;
+
+impl Formula {
+    pub(crate) fn from_wk1(tokens: &[u8], origin: Address) -> Result<(String, Self), ParseError> {
+        let source = Decoder {
+            tokens,
+            origin,
+            stack: Vec::new(),
+        }
+        .decode()?;
+        let formula = Self::parse(&source)?;
+        Ok((source, formula))
+    }
+
+    pub(crate) fn to_wk1(&self, origin: Address) -> Result<Vec<u8>, ParseError> {
+        let mut tokens = Vec::new();
+        emit(&self.root, origin, &mut tokens)?;
+        tokens.push(END);
+        Ok(tokens)
+    }
+}
+
+struct Infix {
+    text: String,
+    precedence: u8,
+}
+
+impl Infix {
+    fn atom(text: String) -> Self {
+        Self {
+            text,
+            precedence: u8::MAX,
+        }
+    }
+
+    fn number(number: f64) -> Result<Self, ParseError> {
+        if !number.is_finite() {
+            return Err(ParseError);
+        }
+        let mut text = number.to_string();
+        if text.len() > 24 {
+            text = format!("{number:e}");
+        }
+        Ok(Self {
+            text,
+            precedence: if number.is_sign_negative() {
+                4
+            } else {
+                u8::MAX
+            },
+        })
+    }
+
+    fn operand(self, min_precedence: u8) -> String {
+        if self.precedence < min_precedence {
+            format!("({})", self.text)
+        } else {
+            self.text
+        }
+    }
+}
+
+struct Decoder<'a> {
+    tokens: &'a [u8],
+    origin: Address,
+    stack: Vec<Infix>,
+}
+
+impl Decoder<'_> {
+    fn decode(mut self) -> Result<String, ParseError> {
+        for _ in 0..=MAX_TOKENS {
+            let [opcode] = self.read()?;
+            let value = match opcode {
+                END if self.tokens.is_empty() && self.stack.len() == 1 => {
+                    return Ok(self.pop()?.text);
+                }
+                NUMBER => Infix::number(f64::from_le_bytes(self.read()?))?,
+                INTEGER => Infix::number(f64::from(i16::from_le_bytes(self.read()?)))?,
+                STRING => Infix::atom(self.string()?),
+                CELL => Infix::atom(self.reference()?),
+                RANGE => Infix::atom(format!("{}..{}", self.reference()?, self.reference()?)),
+                GROUP => Infix::atom(format!("({})", self.pop()?.text)),
+                NEGATIVE | POSITIVE => {
+                    let sign = if opcode == NEGATIVE { '-' } else { '+' };
+                    Infix {
+                        text: format!("{sign}{}", self.pop()?.operand(4)),
+                        precedence: 4,
+                    }
+                }
+                FIRST_OPERATOR..=0x13 => {
+                    let (op, symbol) = OPERATORS[usize::from(opcode - FIRST_OPERATOR)];
+                    let precedence = op.precedence();
+                    let right = self
+                        .pop()?
+                        .operand(precedence + u8::from(op != Binary::Pow));
+                    let left = self
+                        .pop()?
+                        .operand(precedence + u8::from(op == Binary::Pow));
+                    Infix {
+                        text: format!("{left}{symbol}{right}"),
+                        precedence,
+                    }
+                }
+                NA => Infix::atom("@NA".to_owned()),
+                ERR => Infix::atom("@ERR".to_owned()),
+                ABS => self.function("@ABS", 1)?,
+                INT => self.function("@INT", 1)?,
+                IF => self.function("@IF", 3)?,
+                ROUND => self.function("@ROUND", 2)?,
+                FIRST_AGGREGATE..=0x54 => {
+                    let [count] = self.read()?;
+                    self.function(AGGREGATES[usize::from(opcode - FIRST_AGGREGATE)].1, count)?
+                }
+                _ => return Err(ParseError),
+            };
+            if value.text.len() > MAX_SOURCE_BYTES {
+                return Err(ParseError);
+            }
+            self.stack.push(value);
+        }
+        Err(ParseError)
+    }
+
+    fn read<const N: usize>(&mut self) -> Result<[u8; N], ParseError> {
+        let (bytes, rest) = self.tokens.split_first_chunk().ok_or(ParseError)?;
+        self.tokens = rest;
+        Ok(*bytes)
+    }
+
+    fn pop(&mut self) -> Result<Infix, ParseError> {
+        self.stack.pop().ok_or(ParseError)
+    }
+
+    fn reference(&mut self) -> Result<String, ParseError> {
+        let col = u16::from_le_bytes(self.read()?);
+        let row = u16::from_le_bytes(self.read()?);
+        let (col, fixed_col) = coordinate(col, self.origin.col(), COLUMNS).ok_or(ParseError)?;
+        let (row, fixed_row) = coordinate(row, self.origin.row(), ROWS).ok_or(ParseError)?;
+        let address = Address::new(col, row).ok_or(ParseError)?;
+        Ok(Reference {
+            address,
+            fixed_col,
+            fixed_row,
+        }
+        .shifted(0, 0))
+    }
+
+    fn string(&mut self) -> Result<String, ParseError> {
+        let end = self
+            .tokens
+            .iter()
+            .position(|&byte| byte == 0)
+            .ok_or(ParseError)?;
+        if end > MAX_SOURCE_BYTES {
+            return Err(ParseError);
+        }
+        let bytes = &self.tokens[..end];
+        self.tokens = &self.tokens[end + 1..];
+        let text: String = bytes
+            .iter()
+            .map(|&byte| decode_byte(CodePage::Cp437, byte))
+            .collect();
+        Ok(format!("\"{}\"", text.replace('"', "\"\"")))
+    }
+
+    fn function(&mut self, name: &str, count: u8) -> Result<Infix, ParseError> {
+        if count == 0 {
+            return Err(ParseError);
+        }
+        let start = self
+            .stack
+            .len()
+            .checked_sub(usize::from(count))
+            .ok_or(ParseError)?;
+        let mut text = name.to_owned();
+        text.push('(');
+        for (index, arg) in self.stack.drain(start..).enumerate() {
+            if index > 0 {
+                text.push(',');
+            }
+            text.push_str(&arg.text);
+        }
+        text.push(')');
+        Ok(Infix::atom(text))
+    }
+}
+
+fn coordinate(word: u16, origin: u16, size: u16) -> Option<(u16, bool)> {
+    if word & 0x8000 == 0 {
+        return Some((word, true));
+    }
+    fn resolve(word: u16, origin: u16, modulus: u16, size: u16) -> Option<u16> {
+        let bits = word & (modulus - 1);
+        let signed = i32::from(bits) - i32::from(if bits < modulus / 2 { 0 } else { modulus });
+        let target = u16::try_from(i32::from(origin) + signed).ok()?;
+        (target < size).then_some(target)
+    }
+    // Some WK1 writers use only the coordinate's grid bits for negative offsets.
+    let target =
+        resolve(word, origin, 0x4000, size).or_else(|| resolve(word, origin, size, size))?;
+    Some((target, false))
+}
+
+fn emit(expr: &Expr, origin: Address, out: &mut Vec<u8>) -> Result<(), ParseError> {
+    match expr {
+        Expr::Value(CalcValue::Number(n)) => {
+            if let Some(value) = small_integer(*n) {
+                out.push(INTEGER);
+                out.extend(value.to_le_bytes());
+            } else {
+                out.push(NUMBER);
+                out.extend(n.to_le_bytes());
+            }
+        }
+        Expr::Text(text) => {
+            out.push(STRING);
+            out.extend(encode_text(text)?);
+            out.push(0);
+        }
+        Expr::Value(CalcValue::Err) | Expr::Reference(None) => out.push(ERR),
+        Expr::Value(CalcValue::Na) => out.push(NA),
+        Expr::Reference(Some(reference)) => {
+            out.push(CELL);
+            emit_reference(*reference, origin, out);
+        }
+        Expr::Group(expr) => {
+            emit(expr, origin, out)?;
+            out.push(GROUP);
+        }
+        Expr::Unary(op, expr) => {
+            emit(expr, origin, out)?;
+            out.push(match op {
+                Unary::Minus => NEGATIVE,
+                Unary::Plus => POSITIVE,
+                Unary::Abs => ABS,
+                Unary::Int => INT,
+            });
+        }
+        Expr::Binary(op, left, right) => {
+            emit(left, origin, out)?;
+            emit(right, origin, out)?;
+            let opcode = if *op == Binary::Round {
+                ROUND
+            } else {
+                FIRST_OPERATOR
+                    + OPERATORS
+                        .iter()
+                        .position(|(candidate, _)| candidate == op)
+                        .unwrap() as u8
+            };
+            out.push(opcode);
+        }
+        Expr::If(condition, yes, no) => {
+            emit(condition, origin, out)?;
+            emit(yes, origin, out)?;
+            emit(no, origin, out)?;
+            out.push(IF);
+        }
+        Expr::Aggregate(function, args) => {
+            for arg in args {
+                match arg {
+                    Argument::Scalar(expr) => emit(expr, origin, out)?,
+                    Argument::Cells(first, last) => {
+                        out.push(RANGE);
+                        emit_reference(*first, origin, out);
+                        emit_reference(*last, origin, out);
+                    }
+                    Argument::InvalidRange => {
+                        // A single error argument preserves the result of an invalid range.
+                        out.push(ERR);
+                    }
+                }
+            }
+            let index = AGGREGATES
+                .iter()
+                .position(|(candidate, _)| candidate == function)
+                .unwrap();
+            out.extend([
+                FIRST_AGGREGATE + index as u8,
+                u8::try_from(args.len()).map_err(|_| ParseError)?,
+            ]);
+        }
+    }
+    Ok(())
+}
+
+fn emit_reference(reference: Reference, origin: Address, out: &mut Vec<u8>) {
+    fn word(target: u16, origin: u16, fixed: bool) -> u16 {
+        if fixed {
+            target
+        } else {
+            0x8000 | (target.wrapping_sub(origin) & 0x3fff)
+        }
+    }
+    out.extend(word(reference.address.col(), origin.col(), reference.fixed_col).to_le_bytes());
+    out.extend(word(reference.address.row(), origin.row(), reference.fixed_row).to_le_bytes());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sheet::{CellContent, Sheet};
+
+    fn origin() -> Address {
+        Address::parse("B2").unwrap()
+    }
+
+    #[test]
+    fn wk1_rpn_decodes_signed_constants_and_mixed_references() {
+        let (text, _) = Formula::from_wk1(&[5, 0, 0x80, 3], origin()).unwrap();
+        assert_eq!(text, "-32768");
+        let (text, _) = Formula::from_wk1(&[1, 0, 0, 0xff, 0xbf, 3], origin()).unwrap();
+        assert_eq!(text, "$A1");
+        let (text, _) = Formula::from_wk1(&[1, 1, 0x80, 0, 0, 3], origin()).unwrap();
+        assert_eq!(text, "C$1");
+        let tokens = Formula::parse("+IV8192+$A$1")
+            .unwrap()
+            .to_wk1(origin())
+            .unwrap();
+        let (text, _) = Formula::from_wk1(&tokens, origin()).unwrap();
+        assert_eq!(text, "+IV8192+$A$1");
+    }
+
+    #[test]
+    fn wk1_rpn_uses_standard_operator_opcodes_and_restores_grouping() {
+        for (source, opcode) in [
+            ("2+3", 0x09),
+            ("2-3", 0x0a),
+            ("2*3", 0x0b),
+            ("2/3", 0x0c),
+            ("2^3", 0x0d),
+            ("2=3", 0x0e),
+            ("2<>3", 0x0f),
+            ("2<=3", 0x10),
+            ("2>=3", 0x11),
+            ("2<3", 0x12),
+            ("2>3", 0x13),
+        ] {
+            let bytes = [5, 2, 0, 5, 3, 0, opcode, 3];
+            let (text, formula) = Formula::from_wk1(&bytes, origin()).unwrap();
+            assert_eq!(text, source);
+            assert_eq!(formula.to_wk1(origin()).unwrap(), bytes);
+        }
+        let (text, _) =
+            Formula::from_wk1(&[5, 2, 0, 5, 3, 0, 5, 4, 0, 0x0a, 0x0a, 0x17, 3], origin()).unwrap();
+        assert_eq!(text, "+(2-(3-4))");
+        let (text, _) = Formula::from_wk1(&[5, 2, 0, 4, 8, 3], origin()).unwrap();
+        assert_eq!(text, "-(2)");
+    }
+
+    #[test]
+    fn wk1_rpn_round_trips_functions_and_cp437_string_literals() {
+        for (source, opcode, count) in [
+            ("@NA", 0x1f, None),
+            ("@ERR", 0x20, None),
+            ("@ABS(-A1)", 0x21, None),
+            ("@INT(1.25)", 0x22, None),
+            ("@IF(A1=\"D\"\"é\",1,2)", 0x3b, None),
+            ("@ROUND(A1,2)", 0x3f, None),
+            ("@SUM(A1..A3,2)", 0x50, Some(2)),
+            ("@AVG(A1..A3)", 0x51, Some(1)),
+            ("@COUNT(A1..A3)", 0x52, Some(1)),
+            ("@MIN(A1..A3)", 0x53, Some(1)),
+            ("@MAX(A1..A3)", 0x54, Some(1)),
+        ] {
+            let formula = Formula::parse(source).unwrap();
+            let tokens = formula.to_wk1(origin()).unwrap();
+            if let Some(count) = count {
+                assert!(tokens.ends_with(&[opcode, count, 3]));
+            } else {
+                assert!(tokens.ends_with(&[opcode, 3]));
+            }
+            let (decoded, _) = Formula::from_wk1(&tokens, origin()).unwrap();
+            assert_eq!(decoded, source);
+        }
+
+        let a1 = Address::parse("A1").unwrap();
+        let mut sheet = Sheet::default();
+        sheet.enter(a1, "'D\"é").unwrap();
+        sheet
+            .enter_formula(origin(), "@IF(A1=\"D\"\"é\",1,2)")
+            .unwrap();
+        let result = |sheet: &Sheet| match sheet.cell(origin()).unwrap().content {
+            Some(CellContent::Formula { cached, .. }) => cached,
+            _ => panic!("expected a formula"),
+        };
+        assert_eq!(result(&sheet), CalcValue::Number(1.0));
+        sheet.enter(a1, "'different label").unwrap();
+        assert_eq!(result(&sheet), CalcValue::Number(2.0));
+    }
+
+    #[test]
+    fn wk1_rpn_rejects_incomplete_or_unsupported_token_streams() {
+        for tokens in [
+            &[][..],
+            &[3],
+            &[5, 1],
+            &[6, b'A'],
+            &[1, 0, 0, 0],
+            &[0x09, 3],
+            &[5, 1, 0, 5, 2, 0, 3],
+            &[0x50, 2, 3],
+            &[0xff, 3],
+            &[0x1f, 3, 0],
+        ] {
+            assert!(Formula::from_wk1(tokens, origin()).is_err(), "{tokens:?}");
+        }
+    }
+}

@@ -1,6 +1,6 @@
 # HeritageWare Lotus 1-2-3
 
-An interactive spreadsheet targeting the conventional 80×25 DOS interface of Lotus 1-2-3 Release 2.3, with read-only WK1 inspection and import.
+An interactive spreadsheet targeting the conventional 80×25 DOS interface of Lotus 1-2-3 Release 2.3, with WK1 inspection, editing, and saving.
 
 ## Quick start
 
@@ -24,6 +24,9 @@ The worksheet starts at A1. Enter `8` in A1 and press Down to confirm and select
 | Digit, `+`, `-`, `.`, `(`, `@` | Start a value or formula |
 | Letter, `'`, `"`, `^` | Start a label. Explicit prefixes align it left, right, or center respectively |
 | Enter, arrow key | Accept a new entry. An arrow also moves the selection |
+| Arrow after a formula operator, `(`, `,`, or `..` | Enter POINT and insert the highlighted cell address |
+| Period in POINT | Anchor the first endpoint of a formula range |
+| Shift+arrow | Extend the worksheet selection for a range command |
 | F2 | Edit the current cell. Left, Right, Home, End, Backspace, and Delete edit the buffer |
 | Esc | Cancel input or back up one menu level |
 | F9 | Recalculate the worksheet |
@@ -32,12 +35,16 @@ The worksheet starts at A1. Enter `8` in A1 and press Down to confirm and select
 | Ctrl+C | Exit the terminal session |
 
 - `/Worksheet Column Set-Width` sets the active column width. `/Worksheet Global Column-Width` sets all widths. `/Worksheet Erase Yes` starts a blank worksheet.
-- `/Range Erase`, `/Range Format`, and `/Range Label` apply to the active cell. Formats are General, Fixed, Currency, and Percent.
-- `/Copy` and `/Move` prompt for a single destination cell. Copy shifts relative references in typed formulas. Move transfers the cell with its original formula.
+- `/Range Erase`, `/Range Format`, and `/Range Label` apply to the selected rectangle or the active cell. To select by address, open `/Range`, press period, type a range such as `A1..C4`, and press Enter before choosing the command. Formats are General, Fixed, Currency, and Percent. Label alignment offers Left, Right, and Center.
+- `/Copy` and `/Move` take the top-left destination cell. Select the source beforehand or enter a source range such as `A1..C4` at the first prompt, then enter the destination. Copy shifts relative references and preserves absolute coordinates such as `$A$1`. Move retains formula text.
 - `/File Retrieve` and `/File List` show `.wk1` files in the current directory. In Retrieve, choose a file with the arrows and Enter to replace the current worksheet. Press Esc to go back.
-- `/Quit Yes` ends the session.
+- `/File Save` pre-fills the current filename. Press Enter to accept it or type another name. Save adds `.wk1` when you omit the extension. If the destination exists, choose Cancel to keep it or Replace to save over it.
+- `/Data Sort` asks for a Data-Range and a Primary-Key. Enter a column such as `B` and pick Ascending or Descending, or enter `B D` directly. Choose Go to reorder the rows in the rectangle, Reset to clear the settings, or Quit to return to the worksheet. Tied keys keep their order and blank keys sort last. Formulas in the sorted rows shift relative references with the row, and dependent cells recalculate.
+- `/Quit` offers No to resume work and Yes to exit. It warns when Yes would discard unsaved changes.
 
 The sparse worksheet spans A1 through IV8192. Formulas support signed arithmetic, comparisons, mixed and absolute references, `@SUM`, `@AVG`, `@MIN`, `@MAX`, `@COUNT`, `@ABS`, `@INT`, `@ROUND`, `@IF`, `@ERR`, and `@NA`. Ranges use the `A1..A5` syntax. Division by zero returns `ERR`. The status line shows `CIRC` when calculation encounters a circular reference.
+
+To enter `@SUM(A1..A3)` in B1, type `@SUM(`, press Left to point at A1, press period, then press Down twice. Type `)` to return to VALUE and press Enter to save the formula in B1.
 
 ## Headless replay
 
@@ -60,9 +67,9 @@ cargo run --locked -- wk1 formulas fixtures/demo.wk1
 
 `inspect` reports the version and record counts. `cells` prints tab-separated rows with one-based coordinates, original format and label prefix bytes in hexadecimal, and stored values, including the `ERR` and `NA` formula caches. It doubles backslashes and escapes nonprintable or high label bytes as `\xNN`. `formulas` prints the original cache bits and token bytes. [WK1 profile](specs/wk1.md)
 
-## v0.1 limits
+## Stage 1E (B-P2) limits
 
-Edits live in memory. WK1 writing and `/File Save`, macros, multi-cell menu selections, WYSIWYG, printing, graphing, data commands, and the DOS shell are outside this baseline. Interactive import supports WK1 version `0x0406`, CP437 labels, and the supported cell types and formats. Imported formula tokens stay opaque. The worksheet displays the stored result, and F2 accepts replacement formula text. Terminal layout and workflows have implementation-only test evidence. The slash menu and its keyboard navigation are documented for the conventional DOS Release 2.3 interface. [Testing](TESTING.md) · [EPA PC TAP report, December 1991](https://archive.org/details/bitsavers_usepapctap14Lotus123forDOS2.3finalissue199112_1031153)
+Interactive import and save cover WK1 `0x0406`, CP437 text, the cell types and formats above, and column widths within the terminal grid. Supported RPN formulas open as editable Lotus text and recalculate when inputs change. Formulas with unsupported bytecode retain their stored cache and original tokens. Other WK1 metadata, later workbook formats, text-valued formula results, macros, WYSIWYG, and execution of `/Print`, `/Graph`, and `/System` are outside Stage 1E. Data commands are limited to Sort. Terminal workflows have implementation-only replay evidence. The slash menu and its keyboard navigation are documented for the conventional DOS Release 2.3 interface. [Testing](TESTING.md) · [EPA PC TAP report, December 1991](https://archive.org/details/bitsavers_usepapctap14Lotus123forDOS2.3finalissue199112_1031153)
 
 This project is independent of the original vendors. Product names identify historical compatibility targets. [Foundation roadmap](https://github.com/heritageware/foundation/blob/main/ROADMAP.md) · [Compatibility policy](https://github.com/heritageware/foundation/blob/main/COMPATIBILITY.md)
 

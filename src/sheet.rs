@@ -1,5 +1,6 @@
 //! Sparse in-memory worksheet and import of supported WK1 cells.
 
+use std::cmp::Ordering;
 use std::collections::BTreeMap;
 use std::error::Error;
 use std::fmt;
@@ -75,6 +76,51 @@ impl fmt::Display for Address {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CellRange {
+    first: Address,
+    last: Address,
+}
+
+impl CellRange {
+    pub fn new(a: Address, b: Address) -> Self {
+        Self {
+            first: Address::new(a.col().min(b.col()), a.row().min(b.row())).unwrap(),
+            last: Address::new(a.col().max(b.col()), a.row().max(b.row())).unwrap(),
+        }
+    }
+
+    pub fn parse(text: &str) -> Option<Self> {
+        let (first, last) = text.split_once("..").unwrap_or((text, text));
+        Some(Self::new(Address::parse(first)?, Address::parse(last)?))
+    }
+
+    pub fn contains(self, address: Address) -> bool {
+        (self.first.row()..=self.last.row()).contains(&address.row())
+            && self.contains_column(address.col())
+    }
+
+    pub fn contains_column(self, col: u16) -> bool {
+        (self.first.col()..=self.last.col()).contains(&col)
+    }
+
+    pub(crate) fn endpoints(self) -> (Address, Address) {
+        (self.first, self.last)
+    }
+
+    fn at(self, first: Address) -> Option<Self> {
+        let col = first.col() + (self.last.col() - self.first.col());
+        let row = first.row() + (self.last.row() - self.first.row());
+        Some(Self::new(first, Address::new(col, row)?))
+    }
+}
+
+impl fmt::Display for CellRange {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}..{}", self.first, self.last)
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum Format {
     #[default]
@@ -92,6 +138,16 @@ impl Format {
             2 => Self::Currency(decimals),
             3 => Self::Percent(decimals),
             _ => Self::General,
+        }
+    }
+
+    pub(crate) fn to_wk1(self, label: bool) -> u8 {
+        match self {
+            Self::General if label => 0x75,
+            Self::General => 0x71,
+            Self::Fixed(n) => n.min(MAX_DECIMALS),
+            Self::Currency(n) => 0x20 | n.min(MAX_DECIMALS),
+            Self::Percent(n) => 0x30 | n.min(MAX_DECIMALS),
         }
     }
 
@@ -165,9 +221,17 @@ pub struct Cell {
     pub format: Format,
 }
 
+#[derive(Clone, Default)]
+pub(crate) struct CellMetadata {
+    pub format: Option<u8>,
+    pub prefix: Option<u8>,
+    pub tokens: Option<Vec<u8>>,
+}
+
 pub struct Sheet {
     cells: BTreeMap<Address, Cell>,
     formulas: BTreeMap<Address, Formula>,
+    metadata: BTreeMap<Address, CellMetadata>,
     widths: [u8; COLUMNS as usize],
     circular: bool,
 }
@@ -177,6 +241,7 @@ impl Default for Sheet {
         Self {
             cells: BTreeMap::new(),
             formulas: BTreeMap::new(),
+            metadata: BTreeMap::new(),
             widths: [DEFAULT_WIDTH; COLUMNS as usize],
             circular: false,
         }
@@ -192,39 +257,98 @@ impl Sheet {
 
     pub fn from_wk1(worksheet: &Worksheet<'_>) -> Self {
         let mut sheet = Self::default();
+        for (&col, &width) in &worksheet.widths {
+            sheet.set_column_width(col, if width == 0 { DEFAULT_WIDTH } else { width });
+        }
         for cell in worksheet.cells() {
+            let address = Address::new(cell.column, cell.row).unwrap();
+            let mut meta = CellMetadata {
+                format: Some(cell.format),
+                ..CellMetadata::default()
+            };
+            sheet.formulas.remove(&address);
             let content = match cell.value {
                 Value::Integer(value) => CellContent::Number(f64::from(value)),
                 Value::Number { bits } => CellContent::Number(f64::from_bits(bits)),
-                Value::Label { prefix, bytes } => CellContent::Label {
-                    prefix: match prefix {
-                        b'"' => '"',
-                        b'^' => '^',
-                        _ => '\'',
-                    },
-                    text: bytes
-                        .iter()
-                        .map(|&byte| decode_byte(CodePage::Cp437, byte))
-                        .collect(),
-                },
-                Value::Formula { cached_bits, .. } => CellContent::Formula {
-                    source: String::new(),
-                    cached: match FormulaCache::from_bits(cached_bits) {
-                        FormulaCache::Binary64(bits) => CalcValue::Number(f64::from_bits(bits)),
-                        FormulaCache::Error => CalcValue::Err,
-                        FormulaCache::NotAvailable => CalcValue::Na,
-                    },
-                },
+                Value::Label { prefix, bytes } => {
+                    meta.prefix = Some(prefix);
+                    CellContent::Label {
+                        prefix: match prefix {
+                            b'"' => '"',
+                            b'^' => '^',
+                            _ => '\'',
+                        },
+                        text: bytes
+                            .iter()
+                            .map(|&byte| decode_byte(CodePage::Cp437, byte))
+                            .collect(),
+                    }
+                }
+                Value::Formula {
+                    cached_bits,
+                    tokens,
+                } => {
+                    meta.tokens = Some(tokens.to_vec());
+                    let source = if let Ok((source, formula)) = Formula::from_wk1(tokens, address) {
+                        sheet.formulas.insert(address, formula);
+                        source
+                    } else {
+                        String::new()
+                    };
+                    CellContent::Formula {
+                        source,
+                        cached: match FormulaCache::from_bits(cached_bits) {
+                            FormulaCache::Binary64(bits) => CalcValue::Number(f64::from_bits(bits)),
+                            FormulaCache::Error => CalcValue::Err,
+                            FormulaCache::NotAvailable => CalcValue::Na,
+                        },
+                    }
+                }
             };
             sheet.cells.insert(
-                Address::new(cell.column, cell.row).unwrap(),
+                address,
                 Cell {
                     content: Some(content),
                     format: Format::from_wk1(cell.format),
                 },
             );
+            sheet.metadata.insert(address, meta);
         }
+        for (&address, &format) in &worksheet.blank_formats {
+            sheet.formulas.remove(&address);
+            sheet.cells.insert(
+                address,
+                Cell {
+                    content: None,
+                    format: Format::from_wk1(format),
+                },
+            );
+            sheet.metadata.insert(
+                address,
+                CellMetadata {
+                    format: Some(format),
+                    ..CellMetadata::default()
+                },
+            );
+        }
+        sheet.calculate();
         sheet
+    }
+
+    pub fn save(&self, path: &Path, replace: bool) -> Result<(), Box<dyn Error>> {
+        wk1::write_file(self, path, replace)
+    }
+
+    pub(crate) fn cells(&self) -> impl Iterator<Item = (Address, &Cell)> {
+        self.cells.iter().map(|(&address, cell)| (address, cell))
+    }
+
+    pub(crate) fn metadata(&self, address: Address) -> Option<&CellMetadata> {
+        self.metadata.get(&address)
+    }
+
+    pub(crate) fn formula(&self, address: Address) -> Option<&Formula> {
+        self.formulas.get(&address)
     }
 
     pub fn cell(&self, address: Address) -> Option<&Cell> {
@@ -248,6 +372,28 @@ impl Sheet {
         cell.format = format;
         if format == Format::General && cell.content.is_none() {
             self.cells.remove(&address);
+            self.metadata.remove(&address);
+        } else if let Some(original) = self
+            .metadata
+            .get_mut(&address)
+            .and_then(|meta| meta.format.as_mut())
+        {
+            let label = matches!(cell.content, Some(CellContent::Label { .. }));
+            *original = (*original & 0x80) | format.to_wk1(label);
+        }
+    }
+
+    pub fn format_range(&mut self, range: CellRange, format: Format) {
+        if format == Format::General {
+            for address in self.addresses_in(range) {
+                self.set_format(address, format);
+            }
+        } else {
+            for row in range.first.row()..=range.last.row() {
+                for col in range.first.col()..=range.last.col() {
+                    self.set_format(Address::new(col, row).unwrap(), format);
+                }
+            }
         }
     }
 
@@ -259,6 +405,15 @@ impl Sheet {
                 .and_then(|cell| cell.content.as_mut())
         {
             *prefix = alignment;
+            if let Some(meta) = self.metadata.get_mut(&address) {
+                meta.prefix = None;
+            }
+        }
+    }
+
+    pub fn align_range(&mut self, range: CellRange, alignment: char) {
+        for address in self.addresses_in(range) {
+            self.align_label(address, alignment);
         }
     }
 
@@ -294,19 +449,74 @@ impl Sheet {
             },
         };
 
+        self.set_content(address, content, formula);
+        Ok(())
+    }
+
+    pub(crate) fn enter_formula(
+        &mut self,
+        address: Address,
+        source: &str,
+    ) -> Result<(), ParseError> {
+        let formula = Formula::parse(source)?;
+        self.set_content(
+            address,
+            CellContent::Formula {
+                source: source.to_owned(),
+                cached: CalcValue::Err,
+            },
+            Some(formula),
+        );
+        Ok(())
+    }
+
+    fn set_content(&mut self, address: Address, content: CellContent, formula: Option<Formula>) {
+        let label = matches!(content, CellContent::Label { .. });
         self.cells.entry(address).or_default().content = Some(content);
+        if let Some(meta) = self.metadata.get_mut(&address) {
+            if let Some(format) = &mut meta.format
+                && (*format & 0x7f) == 0x75
+                && !label
+            {
+                *format = (*format & 0x80) | Format::General.to_wk1(false);
+            }
+            meta.tokens = None;
+            meta.prefix = None;
+        }
         self.formulas.remove(&address);
         if let Some(formula) = formula {
             self.formulas.insert(address, formula);
         }
         self.calculate();
-        Ok(())
     }
 
     pub fn erase_cell(&mut self, address: Address) {
+        self.remove(address);
+        self.calculate();
+    }
+
+    pub fn erase_range(&mut self, range: CellRange) {
+        self.clear_range(range);
+        self.calculate();
+    }
+
+    fn addresses_in(&self, range: CellRange) -> Vec<Address> {
+        self.cells
+            .range(range.first..=range.last)
+            .filter_map(|(&address, _)| range.contains_column(address.col()).then_some(address))
+            .collect()
+    }
+
+    fn clear_range(&mut self, range: CellRange) {
+        for address in self.addresses_in(range) {
+            self.remove(address);
+        }
+    }
+
+    fn remove(&mut self, address: Address) {
         self.cells.remove(&address);
         self.formulas.remove(&address);
-        self.calculate();
+        self.metadata.remove(&address);
     }
 
     pub fn erase_all(&mut self) {
@@ -315,39 +525,120 @@ impl Sheet {
 
     /// Copy a single cell with relative references, or move it with its original formula.
     pub fn transfer(&mut self, from: Address, to: Address, moving: bool) -> Result<(), ParseError> {
-        if from == to {
+        self.transfer_range(CellRange::new(from, from), to, moving)
+    }
+
+    pub fn transfer_range(
+        &mut self,
+        from: CellRange,
+        to: Address,
+        moving: bool,
+    ) -> Result<(), ParseError> {
+        let target = from.at(to).ok_or(ParseError)?;
+        if from == target {
             return Ok(());
         }
-
+        let cells = self
+            .addresses_in(from)
+            .into_iter()
+            .map(|address| {
+                let target = Address::new(
+                    to.col() + (address.col() - from.first.col()),
+                    to.row() + (address.row() - from.first.row()),
+                )
+                .unwrap();
+                self.relocate(address, target, !moving)
+            })
+            .collect::<Result<Vec<_>, _>>()?;
         if moving {
-            let cell = self.cells.remove(&from);
-            let formula = self.formulas.remove(&from);
-            self.put(to, cell, formula);
-        } else {
-            let mut cell = self.cells.get(&from).cloned();
-            let mut formula = None;
-            if let Some(parsed) = self.formulas.get(&from)
-                && let Some(CellContent::Formula { source, .. }) =
-                    cell.as_mut().and_then(|cell| cell.content.as_mut())
-            {
-                *source = parsed.copy_source(source, from, to);
-                formula = Some(Formula::parse(source)?);
-            }
-            self.put(to, cell, formula);
+            self.clear_range(from);
         }
+        self.clear_range(target);
+        self.place(cells);
         self.calculate();
         Ok(())
     }
 
-    fn put(&mut self, address: Address, cell: Option<Cell>, formula: Option<Formula>) {
-        self.cells.remove(&address);
-        self.formulas.remove(&address);
-        if let Some(cell) = cell {
+    fn relocate(
+        &self,
+        from: Address,
+        to: Address,
+        shift: bool,
+    ) -> Result<RelocatedCell, ParseError> {
+        let mut cell = self.cells[&from].clone();
+        let mut formula = self.formulas.get(&from).cloned();
+        let mut metadata = self.metadata.get(&from).cloned();
+        if from != to
+            && let (Some(parsed), Some(CellContent::Formula { source, .. })) =
+                (&formula, &mut cell.content)
+        {
+            if shift {
+                *source = parsed.copy_source(source, from, to);
+                formula = Some(Formula::parse(source)?);
+            }
+            if let Some(meta) = &mut metadata {
+                meta.tokens = None;
+            }
+        }
+        Ok(RelocatedCell {
+            address: to,
+            cell,
+            formula,
+            metadata,
+        })
+    }
+
+    fn place(&mut self, cells: Vec<RelocatedCell>) {
+        for RelocatedCell {
+            address,
+            cell,
+            formula,
+            metadata,
+        } in cells
+        {
             self.cells.insert(address, cell);
+            if let Some(formula) = formula {
+                self.formulas.insert(address, formula);
+            }
+            if let Some(metadata) = metadata {
+                self.metadata.insert(address, metadata);
+            }
         }
-        if let Some(formula) = formula {
-            self.formulas.insert(address, formula);
+    }
+
+    pub fn sort(
+        &mut self,
+        range: CellRange,
+        column: u16,
+        descending: bool,
+    ) -> Result<(), ParseError> {
+        if !range.contains_column(column) {
+            return Err(ParseError);
         }
+        let first = range.first.row();
+        let mut rows: Vec<_> = (first..=range.last.row())
+            .map(|row| {
+                let key = SortKey::from(self.cell(Address::new(column, row).unwrap()));
+                (row, key)
+            })
+            .collect();
+        rows.sort_by(|(_, a), (_, b)| a.compare(b, descending));
+        let mut destinations = vec![0; rows.len()];
+        for (index, (old_row, _)) in rows.into_iter().enumerate() {
+            destinations[usize::from(old_row - first)] = first + index as u16;
+        }
+        let cells = self
+            .addresses_in(range)
+            .into_iter()
+            .map(|address| {
+                let row = destinations[usize::from(address.row() - first)];
+                self.relocate(address, Address::new(address.col(), row).unwrap(), true)
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        self.clear_range(range);
+        self.place(cells);
+        self.calculate();
+        Ok(())
     }
 
     pub fn calculate(&mut self) {
@@ -366,6 +657,50 @@ impl Sheet {
 
     pub fn is_circular(&self) -> bool {
         self.circular
+    }
+}
+
+struct RelocatedCell {
+    address: Address,
+    cell: Cell,
+    formula: Option<Formula>,
+    metadata: Option<CellMetadata>,
+}
+
+enum SortKey {
+    Number(f64),
+    Text(String),
+    Error,
+    Blank,
+}
+
+impl SortKey {
+    fn from(cell: Option<&Cell>) -> Self {
+        match cell.and_then(|cell| cell.content.as_ref()) {
+            Some(
+                CellContent::Number(n)
+                | CellContent::Formula {
+                    cached: CalcValue::Number(n),
+                    ..
+                },
+            ) => Self::Number(*n),
+            Some(CellContent::Label { text, .. }) => Self::Text(text.to_ascii_uppercase()),
+            Some(CellContent::Formula { .. }) => Self::Error,
+            None => Self::Blank,
+        }
+    }
+
+    fn compare(&self, other: &Self, descending: bool) -> Ordering {
+        let order = match (self, other) {
+            (Self::Number(a), Self::Number(b)) => a.total_cmp(b),
+            (Self::Text(a), Self::Text(b)) => a.cmp(b),
+            (Self::Blank, Self::Blank) | (Self::Error, Self::Error) => Ordering::Equal,
+            (Self::Blank, _) => return Ordering::Greater,
+            (_, Self::Blank) => return Ordering::Less,
+            (Self::Number(_), _) | (_, Self::Error) => Ordering::Less,
+            _ => Ordering::Greater,
+        };
+        if descending { order.reverse() } else { order }
     }
 }
 

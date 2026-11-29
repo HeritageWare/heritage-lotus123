@@ -1,13 +1,23 @@
-//! Bounded record inspection for the Lotus WK1 version 0x0406 profile.
+//! Bounded record inspection and writing for the Lotus WK1 version 0x0406 profile.
 
+use std::collections::BTreeMap;
 use std::error::Error as StdError;
 use std::fmt;
-use std::fs::File;
-use std::io::Read;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read, Write};
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use heritage_dos_console::{CodePage, encode_char};
+
+use crate::formula::{CalcValue, ParseError};
+use crate::sheet::{Address, DEFAULT_WIDTH, Sheet};
 
 const BOF: u16 = 0x0000;
 const EOF: u16 = 0x0001;
+const DIMENSIONS: u16 = 0x0006;
+const COLW1: u16 = 0x0008;
+const BLANK: u16 = 0x000C;
 const INTEGER: u16 = 0x000D;
 const NUMBER: u16 = 0x000E;
 const LABEL: u16 = 0x000F;
@@ -107,6 +117,14 @@ impl FormulaCache {
             _ => Self::Binary64(bits),
         }
     }
+
+    fn to_bits(value: CalcValue) -> u64 {
+        match value {
+            CalcValue::Number(n) => n.to_bits(),
+            CalcValue::Err => 0x7FF0_0000_0000_0000,
+            CalcValue::Na => 0xFFF0_0000_0000_0000,
+        }
+    }
 }
 
 impl fmt::Display for FormulaCache {
@@ -124,6 +142,8 @@ pub struct Worksheet<'a> {
     records: usize,
     skipped: usize,
     cells: Vec<Cell<'a>>,
+    pub(crate) widths: BTreeMap<u16, u8>,
+    pub(crate) blank_formats: BTreeMap<Address, u8>,
 }
 
 impl<'a> Worksheet<'a> {
@@ -144,6 +164,8 @@ impl<'a> Worksheet<'a> {
             records: 1,
             skipped: 0,
             cells: Vec::new(),
+            widths: BTreeMap::new(),
+            blank_formats: BTreeMap::new(),
         };
         while !rest.is_empty() {
             if sheet.records == MAX_RECORDS {
@@ -156,8 +178,34 @@ impl<'a> Worksheet<'a> {
                 BOF => return Err(invalid(offset, "unexpected second BOF")),
                 EOF if payload.is_empty() && next.is_empty() => return Ok(sheet),
                 EOF => return Err(invalid(offset, "unexpected bytes at or after EOF")),
-                INTEGER | NUMBER | LABEL | FORMULA => sheet.cells.push(cell(tag, payload, offset)?),
-                _ => sheet.skipped += 1,
+                INTEGER | NUMBER | LABEL | FORMULA => {
+                    let cell = cell(tag, payload, offset)?;
+                    sheet
+                        .blank_formats
+                        .remove(&Address::new(cell.column, cell.row).unwrap());
+                    sheet.cells.push(cell);
+                }
+                _ => {
+                    // Keep the inspection counts restricted to its original cell profile.
+                    sheet.skipped += 1;
+                    match (tag, payload) {
+                        (COLW1, [lo, hi, width]) => {
+                            let col = u16::from_le_bytes([*lo, *hi]);
+                            if col < crate::sheet::COLUMNS {
+                                sheet.widths.insert(col, *width);
+                            }
+                        }
+                        (BLANK, [format, col_lo, col_hi, row_lo, row_hi]) => {
+                            if let Some(address) = Address::new(
+                                u16::from_le_bytes([*col_lo, *col_hi]),
+                                u16::from_le_bytes([*row_lo, *row_hi]),
+                            ) {
+                                sheet.blank_formats.insert(address, *format);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
             }
             rest = next;
         }
@@ -251,4 +299,158 @@ fn cell(tag: u16, payload: &[u8], offset: usize) -> Result<Cell<'_>, Error> {
         format: *format,
         value,
     })
+}
+
+pub(crate) fn small_integer(value: f64) -> Option<i16> {
+    let integer = value as i16;
+    (f64::from(integer).to_bits() == value.to_bits()).then_some(integer)
+}
+
+pub(crate) fn encode_text(text: &str) -> Result<Vec<u8>, ParseError> {
+    text.chars()
+        .map(|ch| {
+            encode_char(CodePage::Cp437, ch)
+                .filter(|&byte| byte != 0)
+                .ok_or(ParseError)
+        })
+        .collect()
+}
+
+pub(crate) fn write_file(
+    sheet: &Sheet,
+    path: &Path,
+    replace: bool,
+) -> Result<(), Box<dyn StdError>> {
+    let bytes = encode(sheet)?;
+    let directory = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let (mut file, temporary) = loop {
+        let path = directory.join(format!(
+            ".wk1-{}-{}.tmp",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        match OpenOptions::new().write(true).create_new(true).open(&path) {
+            Ok(file) => break (file, path),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error.into()),
+        }
+    };
+    let result = (|| {
+        file.write_all(&bytes)?;
+        file.sync_all()?;
+        drop(file);
+        if replace {
+            fs::rename(&temporary, path)
+        } else {
+            // Publish only if the name is still free after the confirmation check.
+            fs::hard_link(&temporary, path)
+        }
+    })();
+    let _ = fs::remove_file(temporary);
+    Ok(result?)
+}
+
+fn encode(sheet: &Sheet) -> Result<Vec<u8>, Box<dyn StdError>> {
+    use crate::sheet::{COLUMNS, CellContent};
+
+    let mut output = Encoder::default();
+    output.record(BOF, &VERSION.to_le_bytes())?;
+    let mut dimensions = [0xffff; 4];
+    if let Some((first, _)) = sheet.cells().next() {
+        dimensions = [first.col(), first.row(), first.col(), first.row()];
+        for (address, _) in sheet.cells() {
+            dimensions[0] = dimensions[0].min(address.col());
+            dimensions[2] = dimensions[2].max(address.col());
+            dimensions[3] = dimensions[3].max(address.row());
+        }
+    }
+    output.record(DIMENSIONS, &dimensions.map(u16::to_le_bytes).concat())?;
+
+    for column in 0..COLUMNS {
+        let width = sheet.column_width(column);
+        if width != DEFAULT_WIDTH {
+            let [lo, hi] = column.to_le_bytes();
+            output.record(COLW1, &[lo, hi, width])?;
+        }
+    }
+    for (address, cell) in sheet.cells() {
+        let meta = sheet.metadata(address);
+        let format = meta.and_then(|meta| meta.format).unwrap_or_else(|| {
+            cell.format
+                .to_wk1(matches!(cell.content, Some(CellContent::Label { .. })))
+        });
+        let [col_lo, col_hi] = address.col().to_le_bytes();
+        let [row_lo, row_hi] = address.row().to_le_bytes();
+        let mut payload = vec![format, col_lo, col_hi, row_lo, row_hi];
+        let opcode = match &cell.content {
+            Some(CellContent::Number(n)) => {
+                if let Some(integer) = small_integer(*n) {
+                    payload.extend(integer.to_le_bytes());
+                    INTEGER
+                } else {
+                    payload.extend(n.to_le_bytes());
+                    NUMBER
+                }
+            }
+            Some(CellContent::Label { prefix, text }) => {
+                payload.push(meta.and_then(|meta| meta.prefix).unwrap_or(*prefix as u8));
+                payload.extend(
+                    encode_text(text)
+                        .map_err(|_| format!("{address} contains text outside CP437"))?,
+                );
+                payload.push(0);
+                LABEL
+            }
+            Some(CellContent::Formula { cached, .. }) => {
+                let encoded;
+                let tokens = if let Some(tokens) = meta.and_then(|meta| meta.tokens.as_deref()) {
+                    tokens
+                } else {
+                    encoded = sheet
+                        .formula(address)
+                        .ok_or(ParseError)
+                        .and_then(|formula| formula.to_wk1(address))
+                        .map_err(|_| format!("Cannot encode the formula in {address}"))?;
+                    &encoded
+                };
+                let length =
+                    u16::try_from(tokens.len()).map_err(|_| Error::Limit("formula tokens"))?;
+                payload.extend(FormulaCache::to_bits(*cached).to_le_bytes());
+                payload.extend(length.to_le_bytes());
+                payload.extend(tokens);
+                FORMULA
+            }
+            None => BLANK,
+        };
+        output.record(opcode, &payload)?;
+    }
+    output.record(EOF, &[])?;
+    Ok(output.bytes)
+}
+
+#[derive(Default)]
+struct Encoder {
+    bytes: Vec<u8>,
+    records: usize,
+}
+
+impl Encoder {
+    fn record(&mut self, opcode: u16, payload: &[u8]) -> Result<(), Error> {
+        if self.records >= MAX_RECORDS {
+            return Err(Error::Limit("100,000 records"));
+        }
+        if self.bytes.len() + 4 + payload.len() > MAX_FILE_BYTES {
+            return Err(Error::Limit("16 MiB output size"));
+        }
+        let size = u16::try_from(payload.len()).map_err(|_| Error::Limit("record length"))?;
+        self.bytes.extend(opcode.to_le_bytes());
+        self.bytes.extend(size.to_le_bytes());
+        self.bytes.extend(payload);
+        self.records += 1;
+        Ok(())
+    }
 }

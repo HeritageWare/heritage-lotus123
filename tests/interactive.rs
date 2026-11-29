@@ -6,6 +6,7 @@ use std::{fs, io};
 use heritage_dos_console::{COLS, Color, HeadlessBackend, ROWS, parse_scripted_keys};
 use heritage_lotus123::sheet::Sheet;
 use heritage_lotus123::tui::Session;
+use heritage_lotus123::wk1::{Value, Worksheet};
 
 const FIXTURE: &[u8] = include_bytes!("../fixtures/demo.wk1");
 const EXE: &str = env!("CARGO_BIN_EXE_heritage-lotus123");
@@ -133,7 +134,9 @@ fn edits_imported_cells_and_recalculates_live_formulas() {
 #[test]
 fn replaces_a_cached_wk1_formula_through_f2() {
     let workspace = Workspace::new();
-    workspace.write("demo.wk1", FIXTURE);
+    let mut fixture = FIXTURE.to_vec();
+    fixture[81] = 0xff;
+    workspace.write("demo.wk1", &fixture);
     let lines = workspace.run("RIGHT\nRIGHT\nRIGHT\nF2\nENTER", Some("demo.wk1"));
     assert!(lines[0].starts_with("D1: (F2) 1.5"));
     assert_eq!(&lines[4][32..41], "     1.50");
@@ -144,7 +147,7 @@ fn replaces_a_cached_wk1_formula_through_f2() {
     );
     assert!(lines[0].starts_with("D1: (F2) +A1*2"));
     assert_eq!(&lines[4][32..41], "   -84.00");
-    assert_eq!(fs::read(workspace.0.join("demo.wk1")).unwrap(), FIXTURE);
+    assert_eq!(fs::read(workspace.0.join("demo.wk1")).unwrap(), fixture);
 }
 
 #[test]
@@ -249,13 +252,7 @@ fn copies_moves_clears_and_quits_through_the_ring_menu() {
 #[test]
 fn unsupported_commands_report_their_status_and_escape_backs_out() {
     let workspace = Workspace::new();
-    for (script, name) in [
-        ("/ppr", "Range"),
-        ("/gv", "View"),
-        ("/ds", "Sort"),
-        ("/sd", "DOS"),
-        ("/fs", "Save"),
-    ] {
+    for (script, name) in [("/ppr", "Range"), ("/gv", "View"), ("/sd", "DOS")] {
         let lines = workspace.run(&format!("TEXT:{script}"), None);
         assert!(lines[0].ends_with("READY"));
         assert!(lines[24].contains(&format!("{name} is unavailable in v0.1")));
@@ -279,4 +276,297 @@ fn help_remains_byte_for_byte_compatible() {
         assert!(output.stderr.is_empty());
         assert_eq!(output.stdout, expected.as_bytes());
     }
+}
+
+fn rpn_workbook() -> Vec<u8> {
+    fn record(bytes: &mut Vec<u8>, opcode: u16, payload: &[u8]) {
+        bytes.extend(opcode.to_le_bytes());
+        bytes.extend(u16::try_from(payload.len()).unwrap().to_le_bytes());
+        bytes.extend(payload);
+    }
+
+    let mut bytes = Vec::new();
+    record(&mut bytes, 0, &[0x06, 0x04]);
+    record(&mut bytes, 6, &[0, 0, 0, 0, 2, 0, 0, 0]);
+    record(&mut bytes, 0x0d, &[0x00, 0, 0, 0, 0, 8, 0]);
+    record(
+        &mut bytes,
+        0x10,
+        &[
+            0x02, 1, 0, 0, 0, // B1, fixed to two decimals.
+            0, 0, 0, 0, 0, 0, 0x10, 0xc0, // -4.0
+            11, 0, 1, 0xff, 0x80, 0, 0x80, 8, 5, 2, 0, 0x0c, 3, // -A1/2
+        ],
+    );
+    record(
+        &mut bytes,
+        0x10,
+        &[
+            0xa3, 2, 0, 0, 0, 0x42, 0, 0, 0, 0, 0, 0xf8, 0x7f, 2, 0, 0xff, 3,
+        ],
+    );
+    record(&mut bytes, 1, &[]);
+    bytes
+}
+
+#[test]
+fn wk1_rpn_recalculates_after_an_import_and_file_save_round_trips() {
+    let workspace = Workspace::new();
+    let original = rpn_workbook();
+    workspace.write("rpn.wk1", &original);
+    let prefilled = workspace.run("TEXT:/fs", Some("rpn.wk1"));
+    assert_eq!(prefilled[1].trim_end(), "rpn.wk1");
+    let loaded = workspace.run("RIGHT\nF2", Some("rpn.wk1"));
+    assert!(loaded[0].starts_with("B1: (F2) -A1/2"));
+    assert_eq!(loaded[1].trim_end(), "-A1/2");
+
+    let edit_and_save = concat!(
+        "TEXT:12\nENTER\nRIGHT\nTEXT:/wcs\nTEXT:11\nENTER\n",
+        "DOWN\nTEXT:@SUM(A1..A2)\nENTER\n",
+        "TEXT:/fs\nENTER\n",
+    );
+    let confirm = workspace.run(edit_and_save, Some("rpn.wk1"));
+    assert_eq!(confirm[1].trim_end(), "Cancel  Replace");
+    assert_eq!(fs::read(workspace.0.join("rpn.wk1")).unwrap(), original);
+
+    let cancelled = workspace.run(
+        &format!("{edit_and_save}C\nTEXT:/q\nRIGHT"),
+        Some("rpn.wk1"),
+    );
+    assert!(cancelled[2].starts_with("Exit and discard unsaved changes."));
+    assert_eq!(fs::read(workspace.0.join("rpn.wk1")).unwrap(), original);
+
+    let replaced = workspace.run(&format!("{edit_and_save}R"), Some("rpn.wk1"));
+    assert_eq!(replaced[24].trim_end(), "rpn.wk1  Saved");
+    assert_eq!(&replaced[4][14..25], "      -6.00");
+    assert_eq!(&replaced[5][14..25], "         12");
+    let saved = fs::read(workspace.0.join("rpn.wk1")).unwrap();
+    let sheet = Worksheet::parse(&saved).unwrap();
+    assert_eq!(
+        &saved[..25],
+        &[
+            0, 0, 2, 0, 6, 4, // BOF
+            6, 0, 8, 0, 0, 0, 0, 0, 2, 0, 1, 0, // Dimensions
+            8, 0, 3, 0, 1, 0, 11, // Column B width
+        ]
+    );
+    let formulas: Vec<_> = sheet
+        .cells()
+        .iter()
+        .filter(|cell| matches!(cell.value, Value::Formula { .. }))
+        .collect();
+    assert_eq!(formulas[0].format, 2);
+    assert_eq!(
+        formulas[0].value,
+        Value::Formula {
+            cached_bits: (-6.0_f64).to_bits(),
+            tokens: &[1, 0xff, 0x80, 0, 0x80, 8, 5, 2, 0, 0x0c, 3],
+        }
+    );
+    assert_eq!(formulas[1].format, 0xa3);
+    assert_eq!(
+        formulas[1].value,
+        Value::Formula {
+            cached_bits: 0x7ff8_0000_0000_0042,
+            tokens: &[0xff, 3],
+        }
+    );
+    assert_eq!(formulas[2].format, 0x71);
+    assert_eq!(
+        formulas[2].value,
+        Value::Formula {
+            cached_bits: 12.0_f64.to_bits(),
+            tokens: &[2, 0xff, 0xbf, 0xff, 0xbf, 0xff, 0xbf, 0, 0x80, 0x50, 1, 3],
+        }
+    );
+
+    let reopened = workspace.run("RIGHT\nDOWN\nF2", Some("rpn.wk1"));
+    assert_eq!(reopened[1].trim_end(), "@SUM(A1..A2)");
+    assert!(reopened[0].contains("Width 11"));
+    let quit = workspace.run(
+        "TEXT:/fs\nTEXT:copy\nENTER\nTEXT:/q\nRIGHT\nENTER\nDELETE",
+        Some("rpn.wk1"),
+    );
+    assert!(quit[0].ends_with("READY"));
+    assert_eq!(&quit[4][5..14], "       12");
+    assert_eq!(quit[24].trim_end(), "copy.wk1");
+    assert_eq!(fs::read(workspace.0.join("copy.wk1")).unwrap(), saved);
+}
+
+#[test]
+fn file_save_failure_leaves_destination_and_pending_edits_intact() {
+    let workspace = Workspace::new();
+    workspace.write("existing.wk1", b"previous file");
+    let lines = workspace.run(
+        "TEXT:漢\nENTER\nTEXT:/fs\nTEXT:existing.wk1\nENTER\nR",
+        None,
+    );
+    assert!(lines[0].ends_with("ERROR"));
+    assert!(lines[24].contains("text outside CP437"));
+    assert_eq!(
+        fs::read(workspace.0.join("existing.wk1")).unwrap(),
+        b"previous file"
+    );
+    assert!(fs::read_dir(&workspace.0).unwrap().all(|entry| {
+        !entry
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .ends_with(".tmp")
+    }));
+}
+
+#[test]
+fn point_mode_builds_a_range_formula_with_arrows_and_period() {
+    let keys = parse_scripted_keys(concat!(
+        "TEXT:2\nDOWN\nTEXT:3\nDOWN\nTEXT:4\nENTER\nHOME\nRIGHT\n",
+        "TEXT:@SUM(\nLEFT\n.\nDOWN\nDOWN\n)\nENTER"
+    ))
+    .unwrap();
+    let mut backend = HeadlessBackend::with_keys(keys);
+    Session::new(Sheet::default(), None)
+        .run(&mut backend)
+        .unwrap();
+    let frames = backend.frames();
+    let point = &frames[frames.len() - 3];
+    let lines = point.render_text_lines();
+    assert!(lines[0].starts_with("A3:"));
+    assert!(lines[0].ends_with("POINT"));
+    assert_eq!(lines[1].trim_end(), "@SUM(A1..A3");
+    assert_eq!(point.cell(6, 5).unwrap().attr.bg(), Color::LightGray);
+    let value = frames[frames.len() - 2].render_text_lines();
+    assert!(value[0].starts_with("B1:"));
+    assert!(value[0].ends_with("VALUE"));
+    assert_eq!(value[1].trim_end(), "@SUM(A1..A3)");
+    let ready = frames.last().unwrap().render_text_lines();
+    assert!(ready[0].starts_with("B1: @SUM(A1..A3)"));
+    assert_eq!(&ready[4][14..23], "        9");
+
+    let workspace = Workspace::new();
+    let confirmed = workspace.run("TEXT:4\nRIGHT\n+\nLEFT\nENTER", None);
+    assert!(confirmed[0].starts_with("B1: +A1"));
+    let cancelled = workspace.run("RIGHT\n+\nLEFT\nESC", None);
+    assert!(cancelled[0].starts_with("B1:"));
+    assert!(cancelled[0].ends_with("READY"));
+}
+
+#[test]
+fn range_copy_and_move_shift_only_relative_references_on_copy() {
+    let workspace = Workspace::new();
+    let lines = workspace.run(
+        concat!(
+            "TEXT:2\nRIGHT\nTEXT:+A1+$A$1\nENTER\n",
+            "HOME\nDOWN\nTEXT:3\nRIGHT\nTEXT:+A2+$A$1\nENTER\n",
+            "TEXT:/cA1..B2\nENTER\nTEXT:C1\nENTER\nRIGHT\n",
+        ),
+        None,
+    );
+    assert!(lines[0].starts_with("D1: +C1+$A$1"));
+    assert_eq!(&lines[4][5..41], "        2        4        2        4");
+    assert_eq!(&lines[5][5..41], "        3        5        3        5");
+
+    let lines = workspace.run(
+        concat!(
+            "TEXT:2\nRIGHT\nTEXT:+A1+$A$1\nENTER\n",
+            "HOME\nSHIFT+RIGHT\nTEXT:/mB1\nENTER\nRIGHT",
+        ),
+        None,
+    );
+    assert!(lines[0].starts_with("C1: +A1+$A$1"));
+    assert_eq!(&lines[4][5..32], "                 2        0");
+}
+
+#[test]
+fn range_menu_formats_aligns_and_erases_rectangles() {
+    let workspace = Workspace::new();
+    let inputs = concat!(
+        "TEXT:1.25\nRIGHT\nTEXT:2.5\nENTER\n",
+        "HOME\nDOWN\nTEXT:alpha\nRIGHT\nTEXT:beta\nENTER\n"
+    );
+    let lines = workspace.run(
+        &format!("{inputs}TEXT:/r.A1..B1\nENTER\nTEXT:fc\nENTER\nTEXT:/r.A2..B2\nENTER\nTEXT:lr"),
+        None,
+    );
+    assert_eq!(&lines[4][5..23], "    $1.25    $2.50");
+    assert_eq!(&lines[5][5..23], "    alpha     beta");
+
+    let lines = workspace.run(&format!("{inputs}TEXT:/r.A1..B2\nENTER\nE"), None);
+    assert!(lines[4][5..23].trim().is_empty());
+    assert!(lines[5][5..23].trim().is_empty());
+}
+
+#[test]
+fn data_sort_orders_rows_and_recalculates_formulas_in_both_directions() {
+    let workspace = Workspace::new();
+    let input = concat!(
+        "RIGHT\nRIGHT\nRIGHT\nTEXT:+B2\nENTER\nHOME\nDOWN\n",
+        "TEXT:3\nRIGHT\nTEXT:30\nRIGHT\nTEXT:+A2+B2\nENTER\n",
+        "DOWN\nLEFT\nLEFT\nTEXT:1\nRIGHT\nTEXT:10\nRIGHT\nTEXT:+A3+B3\nENTER\n",
+        "DOWN\nLEFT\nLEFT\nTEXT:4\nRIGHT\nTEXT:40\nRIGHT\nTEXT:+A4+B4\nENTER\n",
+        "DOWN\nLEFT\nLEFT\nTEXT:2\nRIGHT\nTEXT:20\nRIGHT\nTEXT:+A5+B5\nENTER\n",
+        "HOME\nTEXT:/dsdA2..C5\nENTER\nTEXT:pa\nENTER\n",
+    );
+    let ascending = workspace.run(&format!("{input}A\nG"), None);
+    assert_eq!(&ascending[4][32..41], "       10");
+    assert_eq!(&ascending[5][5..32], "        1       10       11");
+    assert_eq!(&ascending[6][5..32], "        2       20       22");
+    assert_eq!(&ascending[7][5..32], "        3       30       33");
+    assert_eq!(&ascending[8][5..32], "        4       40       44");
+
+    let descending = workspace.run(&format!("{input}D\nG"), None);
+    assert_eq!(&descending[4][32..41], "       40");
+    assert_eq!(&descending[5][5..32], "        4       40       44");
+    assert_eq!(&descending[8][5..32], "        1       10       11");
+
+    let reset = workspace.run(&format!("{input}D\nR\nG"), None);
+    assert!(reset[0].ends_with("ERROR"));
+    assert!(reset[24].contains("Set Data-Range before sorting"));
+}
+
+#[test]
+fn file_save_writes_cp437_labels_numbers_and_formatted_blanks() {
+    let workspace = Workspace::new();
+    let lines = workspace.run(
+        concat!(
+            "TEXT:1.25\nRIGHT\nTEXT:^Café\nENTER\n",
+            "RIGHT\nTEXT:/rfp\nTEXT:3\nENTER\n",
+            "TEXT:/fs\nTEXT:typed\nENTER",
+        ),
+        None,
+    );
+    assert_eq!(lines[24].trim_end(), "typed.wk1  Saved");
+    let bytes = fs::read(workspace.0.join("typed.wk1")).unwrap();
+    let workbook = Worksheet::parse(&bytes).unwrap();
+    assert_eq!(workbook.cells().len(), 2);
+    assert_eq!(
+        workbook.cells()[0].value,
+        Value::Number {
+            bits: 1.25_f64.to_bits()
+        }
+    );
+    assert_eq!(workbook.cells()[1].format, 0x75);
+    assert_eq!(
+        workbook.cells()[1].value,
+        Value::Label {
+            prefix: b'^',
+            bytes: b"Caf\x82"
+        }
+    );
+    assert_eq!(
+        &bytes[bytes.len() - 13..],
+        &[0x0c, 0, 5, 0, 0x33, 2, 0, 0, 0, 1, 0, 0, 0]
+    );
+
+    let lines = workspace.run("RIGHT\nRIGHT\nTEXT:.5\nENTER", Some("typed.wk1"));
+    assert!(lines[0].starts_with("C1: (P3) 0.5"));
+    assert_eq!(
+        lines[4].chars().skip(23).take(9).collect::<String>(),
+        "  50.000%"
+    );
+    assert!(
+        Sheet::default()
+            .save(&workspace.0.join("typed.wk1"), false)
+            .is_err()
+    );
+    assert_eq!(fs::read(workspace.0.join("typed.wk1")).unwrap(), bytes);
 }

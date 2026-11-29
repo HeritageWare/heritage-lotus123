@@ -6,6 +6,9 @@ use std::ops::{Range, RangeInclusive};
 
 use crate::sheet::{Address, Cell, CellContent};
 
+#[path = "wk1_rpn.rs"]
+mod wk1_rpn;
+
 const MAX_TOKENS: usize = 256;
 const MAX_SOURCE_BYTES: usize = 4096;
 
@@ -94,6 +97,7 @@ impl Reference {
     }
 }
 
+#[derive(Clone)]
 pub(crate) struct Formula {
     root: Expr,
     references: Vec<(Range<usize>, Reference)>,
@@ -132,18 +136,22 @@ impl Formula {
     }
 }
 
+#[derive(Clone)]
 enum Expr {
     Value(CalcValue),
-    Reference(Option<Address>),
+    Text(String),
+    Reference(Option<Reference>),
+    Group(Box<Expr>),
     Unary(Unary, Box<Expr>),
     Binary(Binary, Box<Expr>, Box<Expr>),
     If(Box<Expr>, Box<Expr>, Box<Expr>),
     Aggregate(Aggregate, Vec<Argument>),
 }
 
+#[derive(Clone)]
 enum Argument {
     Scalar(Expr),
-    Cells(Address, Address),
+    Cells(Reference, Reference),
     InvalidRange,
 }
 
@@ -233,7 +241,7 @@ impl Binary {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum Aggregate {
     Sum,
     Avg,
@@ -295,6 +303,7 @@ impl AggregateValues {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Kind {
     Number,
+    Text,
     Reference,
     InvalidRef,
     Function,
@@ -383,6 +392,22 @@ fn tokenize(source: &str) -> Result<Vec<(Kind, Range<usize>)>, ParseError> {
             b'(' => Kind::Open,
             b')' => Kind::Close,
             b',' => Kind::Comma,
+            b'"' => {
+                loop {
+                    offset += bytes
+                        .get(offset..)
+                        .ok_or(ParseError)?
+                        .iter()
+                        .position(|&byte| byte == b'"')
+                        .ok_or(ParseError)?
+                        + 1;
+                    if bytes.get(offset) != Some(&b'"') {
+                        break;
+                    }
+                    offset += 1;
+                }
+                Kind::Text
+            }
             b'.' if bytes.get(offset) == Some(&b'.') => {
                 offset += 1;
                 Kind::Range
@@ -423,6 +448,12 @@ impl Parser<'_> {
                 let number = self.source[span].parse::<f64>().map_err(|_| ParseError)?;
                 Expr::Value(CalcValue::finite(number))
             }
+            Kind::Text => Expr::Text(
+                self.source[span][1..]
+                    .strip_suffix('"')
+                    .unwrap()
+                    .replace("\"\"", "\""),
+            ),
             Kind::Reference => Expr::Reference(Some(self.reference(span)?)),
             Kind::InvalidRef => Expr::Reference(None),
             Kind::Operator(Binary::Add) => Expr::Unary(Unary::Plus, Box::new(self.expression(4)?)),
@@ -430,7 +461,7 @@ impl Parser<'_> {
             Kind::Open => {
                 let expr = self.expression(0)?;
                 self.expect(Kind::Close)?;
-                expr
+                Expr::Group(Box::new(expr))
             }
             Kind::Function => self.function(span)?,
             _ => return Err(ParseError),
@@ -447,10 +478,10 @@ impl Parser<'_> {
         Ok(expr)
     }
 
-    fn reference(&mut self, span: Range<usize>) -> Result<Address, ParseError> {
+    fn reference(&mut self, span: Range<usize>) -> Result<Reference, ParseError> {
         let reference = Reference::parse(&self.source[span.clone()]).ok_or(ParseError)?;
         self.references.push((span, reference));
-        Ok(reference.address)
+        Ok(reference)
     }
 
     fn function(&mut self, span: Range<usize>) -> Result<Expr, ParseError> {
@@ -507,7 +538,7 @@ impl Parser<'_> {
         loop {
             let expr = self.expression(0)?;
             let arg = if self.take(Kind::Range) {
-                let Expr::Reference(first) = expr else {
+                let Expr::Reference(first) = expr.ungrouped() else {
                     return Err(ParseError);
                 };
                 let (kind, span) = self.tokens.next().ok_or(ParseError)?;
@@ -516,15 +547,10 @@ impl Parser<'_> {
                     Kind::InvalidRef => None,
                     _ => return Err(ParseError),
                 };
-                match (first, last) {
+                match (*first, last) {
                     (Some(first), Some(last)) => Argument::Cells(first, last),
                     _ => Argument::InvalidRange,
                 }
-            } else if matches!(function, Aggregate::Count)
-                && matches!(expr, Expr::Reference(Some(_)))
-            {
-                // A single address is an argument even when its cell is blank.
-                Argument::Scalar(Expr::Value(CalcValue::Number(0.0)))
             } else {
                 Argument::Scalar(expr)
             };
@@ -532,6 +558,15 @@ impl Parser<'_> {
             if !self.take(Kind::Comma) {
                 return Ok(Expr::Aggregate(function, args));
             }
+        }
+    }
+}
+
+impl Expr {
+    fn ungrouped(&self) -> &Self {
+        match self {
+            Self::Group(expr) => expr.ungrouped(),
+            _ => self,
         }
     }
 }
@@ -647,13 +682,18 @@ impl<'a> Calculator<'a> {
     fn evaluate(&mut self, expr: &'a Expr) {
         match expr {
             Expr::Value(value) => self.values.push(*value),
-            Expr::Reference(Some(address)) => self.tasks.push(Task::Visit(*address)),
-            Expr::Reference(None) => self.values.push(CalcValue::Err),
+            Expr::Reference(Some(reference)) => self.tasks.push(Task::Visit(reference.address)),
+            Expr::Reference(None) | Expr::Text(_) => self.values.push(CalcValue::Err),
+            Expr::Group(expr) => self.tasks.push(Task::Evaluate(expr)),
             Expr::Unary(op, expr) => {
                 self.tasks.push(Task::Unary(*op));
                 self.tasks.push(Task::Evaluate(expr));
             }
             Expr::Binary(op, lhs, rhs) => {
+                if let Some(value) = self.compare_text(*op, lhs, rhs) {
+                    self.values.push(value);
+                    return;
+                }
                 self.tasks.push(Task::Binary(*op));
                 self.tasks.push(Task::Evaluate(rhs));
                 self.tasks.push(Task::Evaluate(lhs));
@@ -670,6 +710,39 @@ impl<'a> Calculator<'a> {
                 });
                 self.advance_aggregate(aggregate);
             }
+        }
+    }
+
+    fn compare_text(&self, op: Binary, lhs: &Expr, rhs: &Expr) -> Option<CalcValue> {
+        let a = self.text_operand(lhs);
+        let b = self.text_operand(rhs);
+        let (a, b) = match (a, b) {
+            (None, None) => return None,
+            (Some(a), Some(b)) => (a, b),
+            _ => return None,
+        };
+        let value = match op {
+            Binary::Equal => a == b,
+            Binary::NotEqual => a != b,
+            Binary::Less => a < b,
+            Binary::LessEqual => a <= b,
+            Binary::Greater => a > b,
+            Binary::GreaterEqual => a >= b,
+            _ => return None,
+        };
+        Some(CalcValue::Number(f64::from(value)))
+    }
+
+    fn text_operand<'b>(&'b self, expr: &'b Expr) -> Option<&'b str> {
+        match expr.ungrouped() {
+            Expr::Text(text) => Some(text),
+            Expr::Reference(Some(reference)) => {
+                match self.cells.get(&reference.address)?.content.as_ref()? {
+                    CellContent::Label { text, .. } => Some(text),
+                    _ => None,
+                }
+            }
+            _ => None,
         }
     }
 
@@ -704,9 +777,17 @@ impl<'a> AggregateTask<'a> {
             }
             self.range = None;
             match self.args.next()? {
+                Argument::Scalar(expr)
+                    if matches!(self.values.function, Aggregate::Count)
+                        && matches!(expr.ungrouped(), Expr::Reference(Some(_)) | Expr::Text(_)) =>
+                {
+                    // A single address is an argument even when its cell is blank.
+                    self.values.count += 1;
+                }
                 Argument::Scalar(expr) => return Some(Task::Evaluate(expr)),
                 Argument::InvalidRange => self.values.add(CalcValue::Err),
                 Argument::Cells(first, last) => {
+                    let (first, last) = (first.address, last.address);
                     let left = first.col().min(last.col());
                     let right = first.col().max(last.col());
                     let start = Address::new(left, first.row().min(last.row())).unwrap();

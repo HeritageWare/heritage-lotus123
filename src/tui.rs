@@ -11,7 +11,8 @@ use heritage_dos_console::{
 
 use crate::formula::CalcValue;
 use crate::sheet::{
-    Address, COLUMNS, CellContent, Format, MAX_DECIMALS, MAX_WIDTH, ROWS as SHEET_ROWS, Sheet,
+    Address, COLUMNS, CellContent, CellRange, Format, MAX_DECIMALS, MAX_WIDTH, ROWS as SHEET_ROWS,
+    Sheet,
 };
 
 const HEADING: usize = 3;
@@ -32,13 +33,17 @@ const ERROR: Attr = Attr::new(Color::White, Color::Red);
 pub struct Session {
     sheet: Sheet,
     file: Option<PathBuf>,
+    pending_save: Option<PathBuf>,
+    modified: bool,
     address: Address,
+    range_anchor: Option<Address>,
     left: u16,
     top: u16,
     menus: Vec<MenuCursor>,
     mode: Mode,
     notice: String,
     error: Option<String>,
+    sort: SortSettings,
     done: bool,
 }
 
@@ -47,13 +52,17 @@ impl Session {
         Self {
             sheet,
             file,
+            pending_save: None,
+            modified: false,
             address: Address::default(),
+            range_anchor: None,
             left: 0,
             top: 0,
             menus: Vec::new(),
             mode: Mode::Ready,
             notice: String::new(),
             error: None,
+            sort: SortSettings::default(),
             done: false,
         }
     }
@@ -87,6 +96,14 @@ impl Session {
             return;
         }
         self.notice.clear();
+        if key.modifiers.shift
+            && is_arrow(key.code)
+            && matches!(self.mode, Mode::Ready | Mode::Menu)
+        {
+            self.range_anchor.get_or_insert(self.address);
+            self.navigate(key.code);
+            return;
+        }
         match std::mem::take(&mut self.mode) {
             Mode::Ready => self.ready_key(key.code),
             Mode::Menu => self.menu_key(key.code),
@@ -100,42 +117,58 @@ impl Session {
 
         match code {
             Up | Down | Left | Right | Home | PageUp | PageDown | Tab | BackTab => {
+                self.range_anchor = None;
                 self.navigate(code);
             }
             F(2) => {
+                self.range_anchor = None;
                 let content = self
                     .sheet
                     .cell(self.address)
                     .and_then(|cell| cell.content.as_ref());
-                let (text, opaque) = match content {
+                let (text, opaque, formula) = match content {
                     Some(CellContent::Formula { source, .. }) if source.is_empty() => {
-                        (String::new(), true)
+                        (String::new(), true, false)
                     }
-                    Some(content) => (content.raw(), false),
-                    None => (String::new(), false),
+                    Some(content @ CellContent::Formula { .. }) => (content.raw(), false, true),
+                    Some(content) => (content.raw(), false, false),
+                    None => (String::new(), false, false),
                 };
-                self.mode =
-                    Mode::Input(Entry::new(Prompt::Cell(EntryMode::Edit { opaque }), &text));
+                self.mode = Mode::Input(Entry::new(
+                    Prompt::Cell(EntryMode::Edit { opaque, formula }),
+                    &text,
+                ));
             }
             F(9) => {
                 self.sheet.calculate();
                 self.notice = "CALC".to_owned();
             }
-            Delete => self.sheet.erase_cell(self.address),
+            Esc => self.range_anchor = None,
+            Delete => {
+                self.modified |= self.sheet.cell(self.address).is_some();
+                self.sheet.erase_cell(self.address);
+                self.range_anchor = None;
+            }
             Char('/') => {
                 self.menus.push(MenuCursor::new(ROOT));
                 self.mode = Mode::Menu;
             }
             Char(ch @ ('0'..='9' | '+' | '-' | '.' | '(' | '@')) => {
+                self.range_anchor = None;
                 self.mode =
                     Mode::Input(Entry::new(Prompt::Cell(EntryMode::Value), &ch.to_string()));
             }
             Char(ch) if ch.is_alphabetic() || matches!(ch, '\'' | '"' | '^') => {
+                self.range_anchor = None;
                 self.mode =
                     Mode::Input(Entry::new(Prompt::Cell(EntryMode::Label), &ch.to_string()));
             }
             _ => {}
         }
+    }
+
+    fn active_range(&self) -> CellRange {
+        CellRange::new(self.range_anchor.unwrap_or(self.address), self.address)
     }
 
     fn navigate(&mut self, code: KeyCode) {
@@ -222,7 +255,13 @@ impl Session {
             }
             KeyCode::Right => menu.selected = (menu.selected + 1) % menu.items.len(),
             KeyCode::Enter => self.choose_menu_item(),
+            KeyCode::Char('.') if std::ptr::eq(menu.items, RANGE) => {
+                self.prompt(Prompt::Selection);
+            }
             KeyCode::Esc => {
+                if std::ptr::eq(menu.items, REPLACE) {
+                    self.pending_save = None;
+                }
                 self.menus.pop();
                 if self.menus.is_empty() {
                     self.mode = Mode::Ready;
@@ -247,43 +286,53 @@ impl Session {
         let item = menu.items[menu.selected];
         match item.action {
             Action::Submenu(items) => self.menus.push(MenuCursor::new(items)),
-            Action::Prompt(prompt) => {
-                let text = match prompt {
-                    Prompt::Width { global: false } => {
-                        self.sheet.column_width(self.address.col()).to_string()
-                    }
-                    Prompt::Width { global: true } => "9".to_owned(),
-                    Prompt::Decimals(format) => format
-                        .precision(self.sheet.cell(self.address).map(|cell| cell.format))
-                        .to_string(),
-                    _ => String::new(),
-                };
-                let mut entry = Entry::new(prompt, &text);
-                entry.replace_on_type = !text.is_empty();
-                self.mode = Mode::Input(entry);
-            }
+            Action::Prompt(prompt) => self.prompt(prompt),
             Action::Files(retrieve) => match FilePicker::open(retrieve) {
                 Ok(files) => self.mode = Mode::Files(files),
                 Err(error) => self.error = Some(format!("Cannot list WK1 files. {error}")),
             },
-            Action::EraseCell => {
-                self.sheet.erase_cell(self.address);
-                self.close_menu();
+            Action::EraseRange => {
+                self.sheet.erase_range(self.active_range());
+                self.finish_change();
             }
             Action::EraseSheet => {
                 self.sheet.erase_all();
                 self.file = None;
+                self.sort = SortSettings::default();
                 self.navigate(KeyCode::Home);
-                self.close_menu();
+                self.finish_change();
             }
             Action::FormatGeneral => {
-                self.sheet.set_format(self.address, Format::General);
-                self.close_menu();
+                self.sheet
+                    .format_range(self.active_range(), Format::General);
+                self.finish_change();
             }
             Action::AlignLabel(prefix) => {
-                self.sheet.align_label(self.address, prefix);
-                self.close_menu();
+                self.sheet.align_range(self.active_range(), prefix);
+                self.finish_change();
             }
+            Action::Replace => {
+                let path = self.pending_save.take().unwrap();
+                match self.save(path.clone(), true) {
+                    Ok(()) => self.close_menu(),
+                    Err(error) => {
+                        self.pending_save = Some(path);
+                        self.error = Some(error);
+                    }
+                }
+            }
+            Action::SortReset => {
+                self.sort = SortSettings::default();
+                self.notice = "Sort settings reset".to_owned();
+            }
+            Action::SortDirection(descending) => {
+                self.sort.key = self.sort.pending_key.take().map(|col| (col, descending));
+                self.menus.pop();
+            }
+            Action::SortGo => match self.sort_rows() {
+                Ok(()) => self.finish_change(),
+                Err(error) => self.error = Some(error),
+            },
             Action::Cancel => self.close_menu(),
             Action::Quit => {
                 self.close_menu();
@@ -296,14 +345,74 @@ impl Session {
         }
     }
 
+    fn prompt(&mut self, prompt: Prompt) {
+        let text = match prompt {
+            Prompt::Width { global: false } => {
+                self.sheet.column_width(self.address.col()).to_string()
+            }
+            Prompt::Width { global: true } => "9".to_owned(),
+            Prompt::Decimals(format) => format
+                .precision(self.sheet.cell(self.address).map(|cell| cell.format))
+                .to_string(),
+            Prompt::Save => self
+                .file
+                .as_deref()
+                .map_or_else(String::new, |file| file.to_string_lossy().into_owned()),
+            Prompt::SortRange => self
+                .sort
+                .range
+                .or_else(|| self.range_anchor.map(|_| self.active_range()))
+                .map_or_else(String::new, |range| range.to_string()),
+            _ => String::new(),
+        };
+        let mut entry = Entry::new(prompt, &text);
+        entry.replace_on_type = !text.is_empty();
+        self.mode = Mode::Input(entry);
+    }
+
+    fn finish_change(&mut self) {
+        self.modified = true;
+        self.range_anchor = None;
+        self.close_menu();
+    }
+
     fn close_menu(&mut self) {
         self.menus.clear();
+        self.pending_save = None;
         self.mode = Mode::Ready;
     }
 
     fn input_key(&mut self, mut entry: Entry, code: KeyCode) {
         use KeyCode::*;
 
+        let arrow = is_arrow(code);
+        let pointing = entry.point.is_some();
+        if (arrow && (pointing || entry.expects_point())) || (pointing && code == Char('.')) {
+            let point = entry.point.get_or_insert(Point {
+                origin: (self.address, self.left, self.top),
+                anchor: None,
+                start: entry.cursor,
+                end: entry.cursor,
+            });
+            if arrow {
+                self.navigate(code);
+            } else {
+                point.anchor.get_or_insert(self.address);
+            }
+            let reference = point.anchor.map_or_else(
+                || self.address.to_string(),
+                |start| format!("{start}..{}", self.address),
+            );
+            entry.text.splice(point.start..point.end, reference.chars());
+            point.end = point.start + reference.len();
+            entry.cursor = point.end;
+            entry.changed = true;
+            self.mode = Mode::Input(entry);
+            return;
+        }
+        if let Some(point) = entry.point.take() {
+            (self.address, self.left, self.top) = point.origin;
+        }
         if code == Esc {
             if !self.menus.is_empty() {
                 self.mode = Mode::Menu;
@@ -311,15 +420,18 @@ impl Session {
             return;
         }
 
-        let arrow = matches!(code, Up | Down | Left | Right);
         let enter = code == Enter || (arrow && entry.prompt.is_new_cell());
         if enter {
             match self.submit(&entry) {
-                Ok(()) => {
+                Ok(Mode::Ready) => {
                     self.close_menu();
                     if arrow {
                         self.navigate(code);
                     }
+                    return;
+                }
+                Ok(mode) => {
+                    self.mode = mode;
                     return;
                 }
                 Err(error) => self.error = Some(error),
@@ -330,21 +442,27 @@ impl Session {
         self.mode = Mode::Input(entry);
     }
 
-    fn submit(&mut self, entry: &Entry) -> Result<(), String> {
+    fn submit(&mut self, entry: &Entry) -> Result<Mode, String> {
         let text = entry.text.iter().collect::<String>();
         match entry.prompt {
             Prompt::Cell(mode) => {
                 if matches!(mode, EntryMode::Edit { .. }) && !entry.changed {
-                    return Ok(());
+                    return Ok(Mode::Ready);
                 }
                 if text.is_empty() {
-                    if !matches!(mode, EntryMode::Edit { opaque: true }) {
+                    if !matches!(mode, EntryMode::Edit { opaque: true, .. }) {
+                        self.modified |= self.sheet.cell(self.address).is_some();
                         self.sheet.erase_cell(self.address);
                     }
                 } else {
-                    self.sheet
-                        .enter(self.address, &text)
-                        .map_err(|error| error.to_string())?;
+                    if !matches!(mode, EntryMode::Edit { formula: true, .. })
+                        || self.sheet.enter_formula(self.address, &text).is_err()
+                    {
+                        self.sheet
+                            .enter(self.address, &text)
+                            .map_err(|error| error.to_string())?;
+                    }
+                    self.modified = true;
                 }
             }
             Prompt::Width { global } => {
@@ -360,6 +478,7 @@ impl Session {
                     self.sheet.set_column_width(self.address.col(), width);
                 }
                 self.select(self.address);
+                self.modified = true;
             }
             Prompt::Decimals(format) => {
                 let decimals = text
@@ -368,17 +487,127 @@ impl Session {
                     .ok()
                     .filter(|n| *n <= MAX_DECIMALS)
                     .ok_or_else(|| format!("Enter a decimal count from 0 to {MAX_DECIMALS}"))?;
-                self.sheet.set_format(self.address, format.format(decimals));
+                self.sheet
+                    .format_range(self.active_range(), format.format(decimals));
+                self.range_anchor = None;
+                self.modified = true;
             }
             Prompt::Transfer { moving } => {
-                let target = Address::parse(&text)
-                    .ok_or_else(|| "Enter a cell from A1 to IV8192".to_owned())?;
-                self.sheet
-                    .transfer(self.address, target, moving)
-                    .map_err(|error| error.to_string())?;
-                self.select(target);
+                if text.contains("..") {
+                    let source = parse_range(&text)?;
+                    return Ok(Mode::Input(Entry::new(
+                        Prompt::TransferTo { moving, source },
+                        "",
+                    )));
+                }
+                self.transfer(self.active_range(), &text, moving)?;
+            }
+            Prompt::TransferTo { moving, source } => self.transfer(source, &text, moving)?,
+            Prompt::Selection => {
+                let (first, last) = parse_range(&text)?.endpoints();
+                self.range_anchor = Some(first);
+                self.select(last);
+                return Ok(Mode::Menu);
+            }
+            Prompt::Save => {
+                let path = if !entry.changed
+                    && let Some(file) = &self.file
+                {
+                    file.clone()
+                } else {
+                    let text = text.trim();
+                    if text.is_empty() {
+                        return Err("Enter a WK1 filename".to_owned());
+                    }
+                    let mut path = PathBuf::from(text);
+                    if path.extension().is_none() {
+                        path.set_extension("wk1");
+                    }
+                    path
+                };
+                match fs::symlink_metadata(&path) {
+                    Ok(metadata) if metadata.is_dir() => {
+                        return Err("Enter a filename, not a directory".to_owned());
+                    }
+                    Ok(_) => {
+                        self.pending_save = Some(path);
+                        self.menus.push(MenuCursor::new(REPLACE));
+                        return Ok(Mode::Menu);
+                    }
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                        self.save(path, false)?
+                    }
+                    Err(error) => return Err(format!("Cannot save {}. {error}", filename(&path))),
+                }
+            }
+            Prompt::SortRange => {
+                self.sort.range = Some(parse_range(&text)?);
+                return Ok(Mode::Menu);
+            }
+            Prompt::SortKey => {
+                let parts: Vec<_> = text.split_whitespace().collect();
+                let [key, args @ ..] = parts.as_slice() else {
+                    return Err("Enter a key column from A to IV".to_owned());
+                };
+                let col = Address::from_names(key, "1")
+                    .or_else(|| Address::parse(key))
+                    .ok_or_else(|| "Enter a key column from A to IV".to_owned())?
+                    .col();
+                match args {
+                    [] => {
+                        self.sort.pending_key = Some(col);
+                        self.menus.push(MenuCursor::new(SORT_ORDER));
+                    }
+                    [order] if order.eq_ignore_ascii_case("a") => {
+                        self.sort.key = Some((col, false))
+                    }
+                    [order] if order.eq_ignore_ascii_case("d") => self.sort.key = Some((col, true)),
+                    _ => return Err("Enter A for ascending or D for descending".to_owned()),
+                }
+                return Ok(Mode::Menu);
             }
         }
+        Ok(Mode::Ready)
+    }
+
+    fn transfer(&mut self, source: CellRange, text: &str, moving: bool) -> Result<(), String> {
+        let target =
+            Address::parse(text).ok_or_else(|| "Enter a cell from A1 to IV8192".to_owned())?;
+        self.sheet
+            .transfer_range(source, target, moving)
+            .map_err(|_| "Cannot transfer this range to the destination".to_owned())?;
+        self.select(target);
+        self.range_anchor = None;
+        self.modified = true;
+        Ok(())
+    }
+
+    fn save(&mut self, path: PathBuf, replace: bool) -> Result<(), String> {
+        self.sheet
+            .save(&path, replace)
+            .map_err(|error| format!("Cannot save {}. {error}", filename(&path)))?;
+        self.file = Some(path);
+        self.modified = false;
+        self.notice = "Saved".to_owned();
+        Ok(())
+    }
+
+    fn sort_rows(&mut self) -> Result<(), String> {
+        let range = self
+            .sort
+            .range
+            .ok_or_else(|| "Set Data-Range before sorting".to_owned())?;
+        let (col, descending) = self
+            .sort
+            .key
+            .ok_or_else(|| "Set Primary-Key before sorting".to_owned())?;
+        if !range.contains_column(col) {
+            return Err("Primary-Key must be inside Data-Range".to_owned());
+        }
+        self.sheet
+            .sort(range, col, descending)
+            .map_err(|error| error.to_string())?;
+        self.notice = "Sorted".to_owned();
         Ok(())
     }
 
@@ -396,6 +625,9 @@ impl Session {
                         Ok(sheet) => {
                             self.sheet = sheet;
                             self.file = Some(path.clone());
+                            self.modified = false;
+                            self.range_anchor = None;
+                            self.sort = SortSettings::default();
                             self.navigate(Home);
                             self.close_menu();
                             return;
@@ -451,6 +683,7 @@ impl Session {
             match &self.mode {
                 Mode::Ready => "READY",
                 Mode::Menu => "MENU",
+                Mode::Input(entry) if entry.point.is_some() => "POINT",
                 Mode::Input(entry) => entry.prompt.mode(),
                 Mode::Files(_) => "FILES",
             }
@@ -488,7 +721,18 @@ impl Session {
         );
 
         match &self.mode {
-            Mode::Menu => self.menus.last().unwrap().draw(screen),
+            Mode::Menu => {
+                let menu = self.menus.last().unwrap();
+                menu.draw(screen);
+                if std::ptr::eq(menu.items, QUIT) && self.modified {
+                    let help = if menu.selected == 0 {
+                        "Return to the modified worksheet."
+                    } else {
+                        "Exit and discard unsaved changes."
+                    };
+                    screen.write_str(2, 0, help, TEXT);
+                }
+            }
             Mode::Files(files) => {
                 let help = if files.retrieve {
                     "Select a WK1 worksheet to retrieve with Enter. Esc returns to File."
@@ -515,6 +759,17 @@ impl Session {
             );
         }
 
+        let selection = match &self.mode {
+            Mode::Input(entry) => entry
+                .point
+                .as_ref()
+                .and_then(|point| point.anchor)
+                .map_or_else(
+                    || self.active_range(),
+                    |anchor| CellRange::new(anchor, self.address),
+                ),
+            _ => self.active_range(),
+        };
         for (col, start, width) in self.visible_columns() {
             let heading = Address::new(col, 0).unwrap().column_name();
             let heading: String = heading.chars().take(width).collect();
@@ -527,9 +782,11 @@ impl Session {
             for offset in 0..VISIBLE_ROWS {
                 let address = Address::new(col, self.top + offset).unwrap();
                 let row = FIRST_ROW + usize::from(offset);
-                let attr = if address == self.address {
+                let attr = if selection.contains(address) {
                     screen.clear_region(row, start, row, start + width - 1, SELECTED);
-                    screen.set_cursor(row, start);
+                    if address == self.address {
+                        screen.set_cursor(row, start);
+                    }
                     SELECTED
                 } else {
                     TEXT
@@ -594,6 +851,24 @@ fn filename(path: &Path) -> std::borrow::Cow<'_, str> {
         .to_string_lossy()
 }
 
+fn is_arrow(code: KeyCode) -> bool {
+    matches!(
+        code,
+        KeyCode::Up | KeyCode::Down | KeyCode::Left | KeyCode::Right
+    )
+}
+
+fn parse_range(text: &str) -> Result<CellRange, String> {
+    CellRange::parse(text).ok_or_else(|| "Enter a cell or range such as A1..C4".to_owned())
+}
+
+#[derive(Default)]
+struct SortSettings {
+    range: Option<CellRange>,
+    key: Option<(u16, bool)>,
+    pending_key: Option<u16>,
+}
+
 #[derive(Default)]
 enum Mode {
     #[default]
@@ -607,7 +882,7 @@ enum Mode {
 enum EntryMode {
     Value,
     Label,
-    Edit { opaque: bool },
+    Edit { opaque: bool, formula: bool },
 }
 
 #[derive(Clone, Copy)]
@@ -616,6 +891,11 @@ enum Prompt {
     Width { global: bool },
     Decimals(DecimalFormat),
     Transfer { moving: bool },
+    TransferTo { moving: bool, source: CellRange },
+    Selection,
+    Save,
+    SortRange,
+    SortKey,
 }
 
 impl Prompt {
@@ -633,10 +913,10 @@ impl Prompt {
 
     fn help(self) -> &'static str {
         match self {
-            Self::Cell(EntryMode::Edit { opaque: true }) => {
+            Self::Cell(EntryMode::Edit { opaque: true, .. }) => {
                 "Imported formula cache. Type a replacement, or press Esc to cancel."
             }
-            Self::Cell(EntryMode::Edit { opaque: false }) => {
+            Self::Cell(EntryMode::Edit { opaque: false, .. }) => {
                 "Edit cell contents. Enter accepts, Esc cancels."
             }
             Self::Cell(_) => "Enter or an arrow key accepts, Esc cancels.",
@@ -647,8 +927,12 @@ impl Prompt {
                 "Set all column widths (1 to 75). Enter accepts, Esc cancels."
             }
             Self::Decimals(_) => "Number of decimal places (0 to 15). Enter accepts, Esc cancels.",
-            Self::Transfer { moving: false } => "Copy to which cell? Enter a destination address.",
-            Self::Transfer { moving: true } => "Move to which cell? Enter a destination address.",
+            Self::Transfer { .. } => "Enter a destination cell or type a source range first.",
+            Self::TransferTo { .. } => "Enter the top-left destination cell.",
+            Self::Selection => "Enter a cell or range to select, such as A1..C4.",
+            Self::Save => "Enter a WK1 filename to save.",
+            Self::SortRange => "Enter the data range, such as A2..C5.",
+            Self::SortKey => "Enter a column, optionally followed by A or D, such as B D.",
         }
     }
 }
@@ -685,6 +969,14 @@ struct Entry {
     cursor: usize,
     replace_on_type: bool,
     changed: bool,
+    point: Option<Point>,
+}
+
+struct Point {
+    origin: (Address, u16, u16),
+    anchor: Option<Address>,
+    start: usize,
+    end: usize,
 }
 
 impl Entry {
@@ -697,6 +989,25 @@ impl Entry {
             cursor,
             replace_on_type: false,
             changed: false,
+            point: None,
+        }
+    }
+
+    fn expects_point(&self) -> bool {
+        if !matches!(self.prompt, Prompt::Cell(EntryMode::Value)) {
+            return false;
+        }
+        let prefix = &self.text[..self.cursor];
+        if prefix.iter().filter(|&&ch| ch == '"').count() % 2 != 0 {
+            return false;
+        }
+        let Some(end) = prefix.iter().rposition(|ch| !ch.is_whitespace()) else {
+            return false;
+        };
+        match prefix[end] {
+            '+' | '-' | '*' | '/' | '^' | '(' | ',' | '=' | '<' | '>' => true,
+            '.' => prefix[..=end].ends_with(&['.', '.']),
+            _ => false,
         }
     }
 
@@ -737,7 +1048,12 @@ impl Entry {
         let start = self.cursor.saturating_sub(COLS - 1);
         let text = self.text.iter().skip(start).take(COLS).collect::<String>();
         screen.write_str(1, 0, &text, TEXT);
-        screen.write_str(2, 0, self.prompt.help(), TEXT);
+        let help = if self.point.is_some() {
+            "Use arrows to point, period to anchor a range, or Enter to accept."
+        } else {
+            self.prompt.help()
+        };
+        screen.write_str(2, 0, help, TEXT);
         screen.set_cursor(1, self.cursor - start);
         screen.set_cursor_visible(true);
     }
@@ -807,10 +1123,14 @@ enum Action {
     Submenu(&'static [MenuItem]),
     Prompt(Prompt),
     Files(bool),
-    EraseCell,
+    EraseRange,
     EraseSheet,
     FormatGeneral,
     AlignLabel(char),
+    Replace,
+    SortReset,
+    SortDirection(bool),
+    SortGo,
     Cancel,
     Quit,
     Unavailable,
@@ -867,12 +1187,12 @@ const ROOT: &[MenuItem] = &[
     MenuItem::new("Range", "Erase  Format  Label", Action::Submenu(RANGE)),
     MenuItem::new(
         "Copy",
-        "Copy the current cell to a destination.",
+        "Copy a cell or range to a destination.",
         Action::Prompt(Prompt::Transfer { moving: false }),
     ),
     MenuItem::new(
         "Move",
-        "Move the current cell to a destination.",
+        "Move a cell or range to a destination.",
         Action::Prompt(Prompt::Transfer { moving: true }),
     ),
     MenuItem::new(
@@ -932,8 +1252,12 @@ const WORKSHEET: &[MenuItem] = &[
     ),
 ];
 
-const RANGE: &[MenuItem] = &[
-    MenuItem::new("Erase", "Erase the active cell.", Action::EraseCell),
+static RANGE: &[MenuItem] = &[
+    MenuItem::new(
+        "Erase",
+        "Erase the selected cells. Press period to enter a range.",
+        Action::EraseRange,
+    ),
     MenuItem::new(
         "Format",
         "Fixed  General  Currency  Percent",
@@ -966,17 +1290,17 @@ const RANGE: &[MenuItem] = &[
         Action::Submenu(&[
             MenuItem::new(
                 "Left",
-                "Align the active label on the left.",
+                "Align the selected labels on the left.",
                 Action::AlignLabel('\''),
             ),
             MenuItem::new(
                 "Right",
-                "Align the active label on the right.",
+                "Align the selected labels on the right.",
                 Action::AlignLabel('"'),
             ),
             MenuItem::new(
                 "Center",
-                "Center the active label.",
+                "Center the selected labels.",
                 Action::AlignLabel('^'),
             ),
         ]),
@@ -989,7 +1313,11 @@ const FILE: &[MenuItem] = &[
         "Load a WK1 worksheet from the current directory.",
         Action::Files(true),
     ),
-    MenuItem::unavailable("Save"),
+    MenuItem::new(
+        "Save",
+        "Save the worksheet to a WK1 file.",
+        Action::Prompt(Prompt::Save),
+    ),
     MenuItem::unavailable("Combine"),
     MenuItem::unavailable("Extract"),
     MenuItem::new(
@@ -998,6 +1326,11 @@ const FILE: &[MenuItem] = &[
         Action::Files(false),
     ),
     MenuItem::unavailable("Delete"),
+];
+
+static REPLACE: &[MenuItem] = &[
+    MenuItem::new("Cancel", "Keep the existing file.", Action::Cancel),
+    MenuItem::new("Replace", "Replace the existing file.", Action::Replace),
 ];
 
 const PRINT: &[MenuItem] = &[
@@ -1042,7 +1375,11 @@ const GRAPH: &[MenuItem] = &[
 
 const DATA: &[MenuItem] = &[
     MenuItem::unavailable("Query"),
-    MenuItem::unavailable("Sort"),
+    MenuItem::new(
+        "Sort",
+        "Sort worksheet rows by a key column.",
+        Action::Submenu(SORT),
+    ),
     MenuItem::unavailable("Table"),
     MenuItem::unavailable("Distribution"),
     MenuItem::unavailable("Fill"),
@@ -1050,9 +1387,38 @@ const DATA: &[MenuItem] = &[
     MenuItem::unavailable("Parse"),
 ];
 
+const SORT: &[MenuItem] = &[
+    MenuItem::new(
+        "Data-Range",
+        "Set the rectangle to sort.",
+        Action::Prompt(Prompt::SortRange),
+    ),
+    MenuItem::new(
+        "Primary-Key",
+        "Set the key column and sort direction.",
+        Action::Prompt(Prompt::SortKey),
+    ),
+    MenuItem::new("Reset", "Clear the sort settings.", Action::SortReset),
+    MenuItem::new("Go", "Sort the data range.", Action::SortGo),
+    MenuItem::new("Quit", "Return to the worksheet.", Action::Cancel),
+];
+
+const SORT_ORDER: &[MenuItem] = &[
+    MenuItem::new(
+        "Ascending",
+        "Sort by increasing values.",
+        Action::SortDirection(false),
+    ),
+    MenuItem::new(
+        "Descending",
+        "Sort by decreasing values.",
+        Action::SortDirection(true),
+    ),
+];
+
 const SYSTEM: &[MenuItem] = &[MenuItem::unavailable("DOS")];
 
-const QUIT: &[MenuItem] = &[
+static QUIT: &[MenuItem] = &[
     MenuItem::new("No", "Return to the worksheet.", Action::Cancel),
     MenuItem::new("Yes", "Exit Lotus 1-2-3.", Action::Quit),
 ];

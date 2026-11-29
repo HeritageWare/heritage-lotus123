@@ -1,4 +1,4 @@
-//! Interactive Lotus 1-2-3 worksheets and a read-only WK1 file reader.
+//! Interactive Lotus 1-2-3 worksheets and WK1 inspection, import, and writing.
 
 pub mod formula;
 pub mod sheet;
